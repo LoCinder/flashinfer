@@ -136,11 +136,14 @@ class MLANVFP4LoaderQRole:
 class _MLANVFP4DequantBase:
     """Shared scheduler helpers for the K and V expansion roles."""
 
-    # Fetch two adjacent NVFP4 scale blocks with one 128-bit global load.
-    # Each half is still dequantized and stored independently so the original
-    # 16-byte FP8 operand swizzle is preserved.
+    # Fetch eight adjacent NVFP4 scale blocks with four 128-bit global loads.
+    # Each block is still dequantized and stored independently so the
+    # original 16-byte FP8 operand swizzle is preserved.
     block_size = 16
-    load_size = 32
+    load_size = 128
+    blocks_per_load = load_size // block_size
+    rope_load_size = 64
+    rope_blocks_per_load = rope_load_size // block_size
 
     def __init__(self, config: MLAConfig, warp_ids: tuple[int, ...]):
         self.config = config
@@ -175,7 +178,7 @@ class _MLANVFP4DequantBase:
             cutlass.Uint8,
             fp4_ptr.toint(),
             row.memspace,
-            assumed_align=self.load_size // 2,
+            assumed_align=32,
         )
         src = cute.make_tensor(
             byte_ptr,
@@ -191,6 +194,33 @@ class _MLANVFP4DequantBase:
                 dtype=cutlass.Uint8,
             ),
             cute.make_layout(self.load_size // 2),
+        )
+        cute.autovec_copy(src, byte_regs)
+        return regs
+
+    @cute.jit
+    def _load_fp4_rope_vector(self, row: cute.Tensor, vector_idx: cutlass.Int32):
+        fp4_ptr = row.iterator + vector_idx * self.rope_load_size
+        byte_ptr = cute.make_ptr(
+            cutlass.Uint8,
+            fp4_ptr.toint(),
+            row.memspace,
+            assumed_align=self.rope_load_size // 2,
+        )
+        src = cute.make_tensor(
+            byte_ptr,
+            cute.make_layout(self.rope_load_size // 2),
+        )
+        regs = cute.make_rmem_tensor(
+            cute.make_layout(self.rope_load_size),
+            cutlass.Float4E2M1FN,
+        )
+        byte_regs = cute.make_tensor(
+            cute.recast_ptr(
+                regs.iterator,
+                dtype=cutlass.Uint8,
+            ),
+            cute.make_layout(self.rope_load_size // 2),
         )
         cute.autovec_copy(src, byte_regs)
         return regs
@@ -235,7 +265,7 @@ class MLANVFP4DequantKRole(_MLANVFP4DequantBase):
         self.rope_dim = config.rope_dim
         self.cta_tokens = config.mma_qk_tiler[1] // config.cluster_shape_mnk[0]
         self.latent_vectors = self.latent_dim // self.load_size
-        self.rope_vectors = self.rope_dim // self.load_size
+        self.rope_vectors = self.rope_dim // self.rope_load_size
         self.latent_total_vectors = self.cta_tokens * self.latent_vectors
         self.rope_total_vectors = self.cta_tokens * self.rope_vectors
         self.latent_iterations = (
@@ -298,39 +328,30 @@ class MLANVFP4DequantKRole(_MLANVFP4DequantBase):
                 packed_blocks = cute.logical_divide(
                     packed, cute.make_layout(self.block_size)
                 )
-                scale_idx = vector_in_token * 2
-                values_0 = self._dequantize(
-                    packed_blocks[None, 0],
-                    params.mCLSF[token_in_page, scale_idx, token_physical_page],
-                    global_scale,
-                )
-                values_1 = self._dequantize(
-                    packed_blocks[None, 1],
-                    params.mCLSF[token_in_page, scale_idx + 1, token_physical_page],
-                    global_scale,
-                )
-                q_stage = dim // self.mma_qk_tiler[2]
-                dim_in_stage = dim - q_stage * self.mma_qk_tiler[2]
-                self._store_fp8_vector(
-                    params.sKC,
-                    (
-                        (token, dim_in_stage % 32),
-                        0,
-                        dim_in_stage // 32,
-                        (q_stage, stage),
-                    ),
-                    values_0,
-                )
-                self._store_fp8_vector(
-                    params.sKC,
-                    (
-                        (token, (dim_in_stage + self.block_size) % 32),
-                        0,
-                        (dim_in_stage + self.block_size) // 32,
-                        (q_stage, stage),
-                    ),
-                    values_1,
-                )
+                scale_idx = vector_in_token * self.blocks_per_load
+                for block in cutlass.range_constexpr(self.blocks_per_load):
+                    values = self._dequantize(
+                        packed_blocks[None, block],
+                        params.mCLSF[
+                            token_in_page,
+                            scale_idx + block,
+                            token_physical_page,
+                        ],
+                        global_scale,
+                    )
+                    block_global_dim = dim + block * self.block_size
+                    block_q_stage = block_global_dim // self.mma_qk_tiler[2]
+                    block_dim = block_global_dim - block_q_stage * self.mma_qk_tiler[2]
+                    self._store_fp8_vector(
+                        params.sKC,
+                        (
+                            (token, block_dim % 32),
+                            0,
+                            block_dim // 32,
+                            (block_q_stage, stage),
+                        ),
+                        values,
+                    )
 
         for i in cutlass.range(self.rope_iterations, unroll=1):
             linear_vec = local_tid + cutlass.Uint32(i * self.num_threads)
@@ -350,45 +371,36 @@ class MLANVFP4DequantKRole(_MLANVFP4DequantBase):
                 else:
                     token_in_page = token_base + token
                     token_physical_page = physical_page
-                dim = rope_vector * self.load_size
-                packed = self._load_fp4_vector(
+                dim = rope_vector * self.rope_load_size
+                packed = self._load_fp4_rope_vector(
                     params.mKR[token_in_page, None, token_physical_page],
                     rope_vector,
                 )
                 packed_blocks = cute.logical_divide(
                     packed, cute.make_layout(self.block_size)
                 )
-                scale_idx = rope_vector * 2
-                values_0 = self._dequantize(
-                    packed_blocks[None, 0],
-                    params.mKRSF[token_in_page, scale_idx, token_physical_page],
-                    global_scale,
-                )
-                values_1 = self._dequantize(
-                    packed_blocks[None, 1],
-                    params.mKRSF[token_in_page, scale_idx + 1, token_physical_page],
-                    global_scale,
-                )
-                self._store_fp8_vector(
-                    params.sKC_rope,
-                    (
-                        (token, dim % 32),
-                        0,
-                        dim // 32,
-                        stage,
-                    ),
-                    values_0,
-                )
-                self._store_fp8_vector(
-                    params.sKC_rope,
-                    (
-                        (token, (dim + self.block_size) % 32),
-                        0,
-                        (dim + self.block_size) // 32,
-                        stage,
-                    ),
-                    values_1,
-                )
+                scale_idx = rope_vector * self.rope_blocks_per_load
+                for block in cutlass.range_constexpr(self.rope_blocks_per_load):
+                    values = self._dequantize(
+                        packed_blocks[None, block],
+                        params.mKRSF[
+                            token_in_page,
+                            scale_idx + block,
+                            token_physical_page,
+                        ],
+                        global_scale,
+                    )
+                    block_dim = dim + block * self.block_size
+                    self._store_fp8_vector(
+                        params.sKC_rope,
+                        (
+                            (token, block_dim % 32),
+                            0,
+                            block_dim // 32,
+                            stage,
+                        ),
+                        values,
+                    )
 
     @cute.jit
     def run(
@@ -527,42 +539,30 @@ class MLANVFP4DequantVRole(_MLANVFP4DequantBase):
                     packed, cute.make_layout(self.block_size)
                 )
                 scale_idx = global_dim // self.block_size
-                values_0 = self._dequantize(
-                    packed_blocks[None, 0],
-                    params.mCLSF[token_in_page, scale_idx, physical_page],
-                    global_scale,
-                )
-                values_1 = self._dequantize(
-                    packed_blocks[None, 1],
-                    params.mCLSF[token_in_page, scale_idx + 1, physical_page],
-                    global_scale,
-                )
 
                 p_stage = token // self.tokens_per_p_stage
                 token_in_stage = token - p_stage * self.tokens_per_p_stage
-                self._store_fp8_vector(
-                    params.sVC,
-                    (
-                        (dim_in_stage, token_in_stage % 32),
-                        0,
-                        token_in_stage // 32,
-                        ((acc_stage, p_stage), stage),
-                    ),
-                    values_0,
-                )
-                self._store_fp8_vector(
-                    params.sVC,
-                    (
+                for block in cutlass.range_constexpr(self.blocks_per_load):
+                    values = self._dequantize(
+                        packed_blocks[None, block],
+                        params.mCLSF[
+                            token_in_page,
+                            scale_idx + block,
+                            physical_page,
+                        ],
+                        global_scale,
+                    )
+                    block_dim = dim_in_stage + block * self.block_size
+                    self._store_fp8_vector(
+                        params.sVC,
                         (
-                            dim_in_stage + self.block_size,
-                            token_in_stage % 32,
+                            (block_dim, token_in_stage % 32),
+                            0,
+                            token_in_stage // 32,
+                            ((acc_stage, p_stage), stage),
                         ),
-                        0,
-                        token_in_stage // 32,
-                        ((acc_stage, p_stage), stage),
-                    ),
-                    values_1,
-                )
+                        values,
+                    )
 
     @cute.jit
     def run(
