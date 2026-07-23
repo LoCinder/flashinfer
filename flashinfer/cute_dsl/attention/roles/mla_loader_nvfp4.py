@@ -1,0 +1,502 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Loader roles for FP8-query MLA with a packed NVFP4 KV cache.
+
+The persistent cache contains only E2M1 values (two per byte) and one E4M3
+scale per 16 logical values.  K and V warp groups vector-load sixteen E2M1
+values at a time, apply the block/global scales in registers, round once to
+E4M3, and publish the original dense-FP8 SMEM operands to tcgen05.
+"""
+
+from types import SimpleNamespace
+
+import cutlass
+import cutlass.cute as cute
+import cutlass.cute.nvgpu.cpasync as cpasync
+from cutlass.pipeline import PipelineProducer
+
+from ..mla_config import MLAConfig
+from ..scheduler.mla_persistent import (
+    MLAStaticTileSchedulerParams,
+    create_mla_static_tile_scheduler,
+)
+
+
+class MLANVFP4LoaderQRole:
+    """TMA-load the FP8 query once per scheduled work tile."""
+
+    def __init__(self, config: MLAConfig):
+        self.config = config
+        self.mma_qk_tiler = config.mma_qk_tiler
+        self.mma_qk_rope_tiler = config.mma_qk_rope_tiler
+        self.iterations_qk_latent = config.iterations_qk_latent
+        self.iterations_qk_rope = config.iterations_qk_rope
+        self.is_var_split_kv = config.is_var_split_kv
+
+    @cute.jit
+    def _get_k_tile_count(
+        self,
+        split_kv: cutlass.Int32,
+        cache_seqs: cute.Tensor,
+        block_split_kvs: cute.Tensor,
+        blk_coord: cute.Coord,
+    ) -> cutlass.Int32:
+        K = cache_seqs[blk_coord[2]]
+        if cutlass.const_expr(self.is_var_split_kv):
+            split_kv = block_split_kvs[blk_coord[2]]
+        k_tile_total = cute.ceil_div(K, self.mma_qk_tiler[1])
+        k_tile_per_cta = cute.ceil_div(k_tile_total, split_kv)
+        k_index = blk_coord[3] * k_tile_per_cta
+        return max(0, min(k_tile_total, k_index + k_tile_per_cta) - k_index)
+
+    @cute.jit
+    def _setup_partitions(
+        self,
+        q_params: SimpleNamespace,
+        blk_coord: cute.Coord,
+    ):
+        q_tiler_mk = cute.select(self.mma_qk_tiler, mode=[0, 2])
+        gQL = cute.flat_divide(q_params.mQL, q_tiler_mk)
+        q_rope_tiler_mk = cute.select(self.mma_qk_rope_tiler, mode=[0, 2])
+        gQR = cute.flat_divide(q_params.mQR, q_rope_tiler_mk)
+
+        thr_mma = q_params.tiled_mma_qk.get_slice(
+            blk_coord[0] % cute.size(q_params.tiled_mma_qk.thr_id)
+        )
+        tSgQL = thr_mma.partition_A(gQL)
+        tSgQR = thr_mma.partition_A(gQR)
+
+        tQsQ, tQLgQL_mkl = cpasync.tma_partition(
+            q_params.tma_atom_q_latent,
+            0,
+            cute.make_layout(1),
+            cute.group_modes(q_params.sQ, 0, 3),
+            cute.group_modes(tSgQL, 0, 3),
+        )
+        tQsQ_rope, tQRgQR_mkl = cpasync.tma_partition(
+            q_params.tma_atom_q_rope,
+            0,
+            cute.make_layout(1),
+            cute.group_modes(q_params.sQ_rope, 0, 3),
+            cute.group_modes(tSgQR, 0, 3),
+        )
+        return (
+            tQsQ,
+            tQsQ_rope,
+            tQLgQL_mkl[None, None, None, blk_coord[1], blk_coord[2]],
+            tQRgQR_mkl[None, None, None, blk_coord[1], blk_coord[2]],
+        )
+
+    @cute.jit
+    def run(
+        self,
+        q_params: SimpleNamespace,
+        split_kv: cutlass.Int32,
+        cache_seqs: cute.Tensor,
+        block_split_kvs: cute.Tensor,
+        load_q_producer: PipelineProducer,
+        tile_sched_params: MLAStaticTileSchedulerParams,
+    ):
+        tile_sched = create_mla_static_tile_scheduler(
+            tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
+        )
+        work_tile = tile_sched.initial_work_tile_info()
+        while work_tile.is_valid_tile:
+            blk_coord = work_tile.tile_idx
+            k_tile_count = self._get_k_tile_count(
+                split_kv, cache_seqs, block_split_kvs, blk_coord
+            )
+            if k_tile_count > 0:
+                tQsQ, tQsQ_rope, tQLgQL, tQRgQR = self._setup_partitions(
+                    q_params, blk_coord
+                )
+                q_handle = load_q_producer.acquire_and_advance()
+                for i in cutlass.range_constexpr(self.iterations_qk_latent):
+                    cute.copy(
+                        q_params.tma_atom_q_latent,
+                        tQLgQL[None, 0, i],
+                        tQsQ[None, (i, 0)],
+                        tma_bar_ptr=q_handle.barrier,
+                    )
+                for i in cutlass.range_constexpr(self.iterations_qk_rope):
+                    cute.copy(
+                        q_params.tma_atom_q_rope,
+                        tQRgQR[None, 0, i],
+                        tQsQ_rope[None, i],
+                        tma_bar_ptr=q_handle.barrier,
+                    )
+
+            tile_sched.advance_to_next_work()
+            work_tile = tile_sched.get_current_work()
+
+        load_q_producer.tail()
+
+
+class _MLANVFP4DequantBase:
+    """Shared scheduler helpers for the K and V expansion roles."""
+
+    # Match the NVFP4 scale granularity.  Loading/dequantizing 16 values at
+    # once avoids fetching the same scale twice and lets both the packed
+    # global load (64 bits) and expanded SMEM store (128 bits) vectorize.
+    vector_size = 16
+
+    def __init__(self, config: MLAConfig, warp_ids: tuple[int, ...]):
+        self.config = config
+        self.mma_qk_tiler = config.mma_qk_tiler
+        self.page_size = config.page_size
+        self.is_var_split_kv = config.is_var_split_kv
+        self.warp_ids = warp_ids
+        self.num_threads = len(warp_ids) * 32
+        self.first_thread = warp_ids[0] * 32
+
+    @cute.jit
+    def _get_k_tile_count(
+        self,
+        split_kv: cutlass.Int32,
+        cache_seqs: cute.Tensor,
+        block_split_kvs: cute.Tensor,
+        blk_coord: cute.Coord,
+    ) -> tuple[cutlass.Int32, cutlass.Int32]:
+        K = cache_seqs[blk_coord[2]]
+        if cutlass.const_expr(self.is_var_split_kv):
+            split_kv = block_split_kvs[blk_coord[2]]
+        k_tile_total = cute.ceil_div(K, self.mma_qk_tiler[1])
+        k_tile_per_cta = cute.ceil_div(k_tile_total, split_kv)
+        k_index = blk_coord[3] * k_tile_per_cta
+        k_tile_count = max(0, min(k_tile_total, k_index + k_tile_per_cta) - k_index)
+        return k_index, k_tile_count
+
+    @cute.jit
+    def _load_fp4_vector(self, row: cute.Tensor, vector_idx: cutlass.Int32):
+        fp4_ptr = row.iterator + vector_idx * self.vector_size
+        byte_ptr = cute.make_ptr(
+            cutlass.Uint8,
+            fp4_ptr.toint(),
+            row.memspace,
+            assumed_align=self.vector_size // 2,
+        )
+        src = cute.make_tensor(
+            byte_ptr,
+            cute.make_layout(self.vector_size // 2),
+        )
+        regs = cute.make_rmem_tensor(
+            cute.make_layout(self.vector_size),
+            cutlass.Float4E2M1FN,
+        )
+        byte_regs = cute.make_tensor(
+            cute.recast_ptr(
+                regs.iterator,
+                dtype=cutlass.Uint8,
+            ),
+            cute.make_layout(self.vector_size // 2),
+        )
+        cute.autovec_copy(src, byte_regs)
+        return regs
+
+    @cute.jit
+    def _store_fp8_vector(
+        self,
+        smem: cute.Tensor,
+        coord: cute.Coord,
+        values: cute.Tensor,
+    ):
+        """Store one aligned NVFP4 block through the operand's SMEM swizzle."""
+        offset = cute.crd2idx(coord, smem.layout)
+        dst = cute.make_tensor(
+            smem.iterator + offset,
+            cute.make_layout(self.vector_size),
+        )
+        cute.autovec_copy(values, dst)
+
+    @cute.jit
+    def _dequantize(
+        self,
+        packed: cute.Tensor,
+        scale: cutlass.Float8E4M3FN,
+        global_scale: cutlass.Float16,
+    ):
+        values = packed.load().to(cutlass.Float16)
+        combined_scale = scale.to(cutlass.Float16) * global_scale
+        result = cute.make_rmem_tensor(
+            cute.make_layout(self.vector_size), cutlass.Float8E4M3FN
+        )
+        result.store((values * combined_scale).to(cutlass.Float8E4M3FN))
+        return result
+
+
+class MLANVFP4DequantKRole(_MLANVFP4DequantBase):
+    """Expand the CTA-local 64x(512+64) K tile into FP8 SMEM."""
+
+    def __init__(self, config: MLAConfig, warp_ids: tuple[int, ...]):
+        super().__init__(config, warp_ids)
+        self.latent_dim = config.latent_dim
+        self.rope_dim = config.rope_dim
+        self.cta_tokens = config.mma_qk_tiler[1] // config.cluster_shape_mnk[0]
+        self.latent_vectors = self.latent_dim // self.vector_size
+        self.rope_vectors = self.rope_dim // self.vector_size
+        self.latent_total_vectors = self.cta_tokens * self.latent_vectors
+        self.rope_total_vectors = self.cta_tokens * self.rope_vectors
+        self.latent_iterations = (
+            self.latent_total_vectors + self.num_threads - 1
+        ) // self.num_threads
+        self.rope_iterations = (
+            self.rope_total_vectors + self.num_threads - 1
+        ) // self.num_threads
+
+    @cute.jit
+    def _expand_one_tile(
+        self,
+        params: SimpleNamespace,
+        page_table: cute.Tensor,
+        k_index: cutlass.Int32,
+        cta_rank: cutlass.Int32,
+        stage: cutlass.Int32,
+        local_tid: cutlass.Uint32,
+        global_scale: cutlass.Float16,
+    ):
+        seq_base = cutlass.Uint32(
+            k_index * self.mma_qk_tiler[1] + cta_rank * self.cta_tokens
+        )
+        if cutlass.const_expr(self.page_size >= self.cta_tokens):
+            page_slot = seq_base // self.page_size
+            token_base = seq_base - page_slot * self.page_size
+            physical_page = page_table[page_slot]
+
+        # Keep latent and RoPE in separate power-of-two-shaped loops.  The
+        # combined 36-vectors-per-token indexing otherwise lowers to a signed
+        # integer division and a data-dependent branch for every NVFP4 block.
+        for i in cutlass.range(self.latent_iterations, unroll=1):
+            linear_vec = local_tid + cutlass.Uint32(i * self.num_threads)
+            if linear_vec < self.latent_total_vectors:
+                token = linear_vec // self.latent_vectors
+                vector_in_token = linear_vec - token * self.latent_vectors
+                if cutlass.const_expr(self.page_size < self.cta_tokens):
+                    seq_offset = seq_base + token
+                    token_page_slot = seq_offset // self.page_size
+                    token_in_page = seq_offset - token_page_slot * self.page_size
+                    token_physical_page = page_table[token_page_slot]
+                else:
+                    token_in_page = token_base + token
+                    token_physical_page = physical_page
+
+                dim = vector_in_token * self.vector_size
+                packed = self._load_fp4_vector(
+                    params.mCL[token_in_page, None, token_physical_page],
+                    vector_in_token,
+                )
+                values = self._dequantize(
+                    packed,
+                    params.mCLSF[token_in_page, vector_in_token, token_physical_page],
+                    global_scale,
+                )
+                q_stage = dim // self.mma_qk_tiler[2]
+                dim_in_stage = dim - q_stage * self.mma_qk_tiler[2]
+                self._store_fp8_vector(
+                    params.sKC,
+                    (
+                        (token, dim_in_stage % 32),
+                        0,
+                        dim_in_stage // 32,
+                        (q_stage, stage),
+                    ),
+                    values,
+                )
+
+        for i in cutlass.range(self.rope_iterations, unroll=1):
+            linear_vec = local_tid + cutlass.Uint32(i * self.num_threads)
+            if linear_vec < self.rope_total_vectors:
+                token = linear_vec // self.rope_vectors
+                rope_vector = linear_vec - token * self.rope_vectors
+                if cutlass.const_expr(self.page_size < self.cta_tokens):
+                    seq_offset = seq_base + token
+                    token_page_slot = seq_offset // self.page_size
+                    token_in_page = seq_offset - token_page_slot * self.page_size
+                    token_physical_page = page_table[token_page_slot]
+                else:
+                    token_in_page = token_base + token
+                    token_physical_page = physical_page
+                dim = rope_vector * self.vector_size
+                packed = self._load_fp4_vector(
+                    params.mKR[token_in_page, None, token_physical_page],
+                    rope_vector,
+                )
+                values = self._dequantize(
+                    packed,
+                    params.mKRSF[token_in_page, rope_vector, token_physical_page],
+                    global_scale,
+                )
+                self._store_fp8_vector(
+                    params.sKC_rope,
+                    (
+                        (token, dim % 32),
+                        0,
+                        dim // 32,
+                        stage,
+                    ),
+                    values,
+                )
+
+    @cute.jit
+    def run(
+        self,
+        params: SimpleNamespace,
+        mPT: cute.Tensor,
+        mKVScale: cute.Tensor,
+        split_kv: cutlass.Int32,
+        cache_seqs: cute.Tensor,
+        block_split_kvs: cute.Tensor,
+        load_k_producer: PipelineProducer,
+        tile_sched_params: MLAStaticTileSchedulerParams,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        local_tid = cutlass.Uint32(tidx - self.first_thread)
+        global_scale = cutlass.Float16(mKVScale[0])
+        tile_sched = create_mla_static_tile_scheduler(
+            tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
+        )
+        work_tile = tile_sched.initial_work_tile_info()
+        while work_tile.is_valid_tile:
+            blk_coord = work_tile.tile_idx
+            page_table = mPT[None, blk_coord[2]]
+            k_index, k_tile_count = self._get_k_tile_count(
+                split_kv, cache_seqs, block_split_kvs, blk_coord
+            )
+            while k_tile_count > 0:
+                handle = load_k_producer.acquire_and_advance()
+                self._expand_one_tile(
+                    params,
+                    page_table,
+                    k_index,
+                    blk_coord[0],
+                    handle.index,
+                    local_tid,
+                    global_scale,
+                )
+                cute.arch.fence_view_async_shared()
+                handle.commit()
+                k_index += 1
+                k_tile_count -= 1
+
+            tile_sched.advance_to_next_work()
+            work_tile = tile_sched.get_current_work()
+
+        load_k_producer.tail()
+
+
+class MLANVFP4DequantVRole(_MLANVFP4DequantBase):
+    """Expand the CTA-local 128x256 V tile into FP8 SMEM."""
+
+    def __init__(self, config: MLAConfig, warp_ids: tuple[int, ...]):
+        super().__init__(config, warp_ids)
+        self.latent_dim = config.latent_dim
+        self.cta_dims = config.latent_dim // config.cluster_shape_mnk[0]
+        self.dims_per_acc_stage = config.mma_pv_tiler[1] // config.cluster_shape_mnk[0]
+        self.tile_tokens = config.mma_qk_tiler[1]
+        self.tokens_per_p_stage = config.mma_pv_tiler[2]
+        self.vectors_per_token = self.cta_dims // self.vector_size
+        self.total_vectors = self.tile_tokens * self.vectors_per_token
+        self.iterations = (
+            self.total_vectors + self.num_threads - 1
+        ) // self.num_threads
+
+    @cute.jit
+    def _expand_one_tile(
+        self,
+        params: SimpleNamespace,
+        page_table: cute.Tensor,
+        k_index: cutlass.Int32,
+        cta_rank: cutlass.Int32,
+        stage: cutlass.Int32,
+        local_tid: cutlass.Uint32,
+        global_scale: cutlass.Float16,
+    ):
+        for i in cutlass.range(self.iterations, unroll=1):
+            linear_vec = local_tid + cutlass.Uint32(i * self.num_threads)
+            if linear_vec < self.total_vectors:
+                token = linear_vec // self.vectors_per_token
+                local_dim = (
+                    linear_vec - token * self.vectors_per_token
+                ) * self.vector_size
+
+                acc_stage = local_dim // self.dims_per_acc_stage
+                dim_in_stage = local_dim - acc_stage * self.dims_per_acc_stage
+                global_dim = (
+                    acc_stage * self.config.mma_pv_tiler[1]
+                    + cta_rank * self.dims_per_acc_stage
+                    + dim_in_stage
+                )
+
+                seq_offset = cutlass.Uint32(k_index * self.tile_tokens) + token
+                page_slot = seq_offset // self.page_size
+                token_in_page = seq_offset - page_slot * self.page_size
+                physical_page = page_table[page_slot]
+
+                packed = self._load_fp4_vector(
+                    params.mCL[token_in_page, None, physical_page],
+                    global_dim // self.vector_size,
+                )
+                values = self._dequantize(
+                    packed,
+                    params.mCLSF[token_in_page, global_dim // 16, physical_page],
+                    global_scale,
+                )
+
+                p_stage = token // self.tokens_per_p_stage
+                token_in_stage = token - p_stage * self.tokens_per_p_stage
+                self._store_fp8_vector(
+                    params.sVC,
+                    (
+                        (dim_in_stage, token_in_stage % 32),
+                        0,
+                        token_in_stage // 32,
+                        ((acc_stage, p_stage), stage),
+                    ),
+                    values,
+                )
+
+    @cute.jit
+    def run(
+        self,
+        params: SimpleNamespace,
+        mPT: cute.Tensor,
+        mKVScale: cute.Tensor,
+        split_kv: cutlass.Int32,
+        cache_seqs: cute.Tensor,
+        block_split_kvs: cute.Tensor,
+        load_v_producer: PipelineProducer,
+        tile_sched_params: MLAStaticTileSchedulerParams,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        local_tid = cutlass.Uint32(tidx - self.first_thread)
+        global_scale = cutlass.Float16(mKVScale[0])
+        tile_sched = create_mla_static_tile_scheduler(
+            tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
+        )
+        work_tile = tile_sched.initial_work_tile_info()
+        while work_tile.is_valid_tile:
+            blk_coord = work_tile.tile_idx
+            page_table = mPT[None, blk_coord[2]]
+            k_index, k_tile_count = self._get_k_tile_count(
+                split_kv, cache_seqs, block_split_kvs, blk_coord
+            )
+            while k_tile_count > 0:
+                handle = load_v_producer.acquire_and_advance()
+                self._expand_one_tile(
+                    params,
+                    page_table,
+                    k_index,
+                    blk_coord[0],
+                    handle.index,
+                    local_tid,
+                    global_scale,
+                )
+                cute.arch.fence_view_async_shared()
+                handle.commit()
+                k_index += 1
+                k_tile_count -= 1
+
+            tile_sched.advance_to_next_work()
+            work_tile = tile_sched.get_current_work()
+
+        load_v_producer.tail()

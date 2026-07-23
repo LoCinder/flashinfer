@@ -750,6 +750,165 @@ def test_cute_dsl_mla_decode_fp8(
         )
 
 
+@pytest.mark.parametrize("batch_size", [1, 4])
+@pytest.mark.parametrize("seq_len_k", [128, 512, 2048])
+@pytest.mark.parametrize("page_size", [32, 64, 128])
+@pytest.mark.parametrize("is_var_seq", [False, True])
+def test_cute_dsl_mla_decode_nvfp4_kv(batch_size, seq_len_k, page_size, is_var_seq):
+    """Test packed NVFP4 KV expansion against the same values stored as FP8."""
+    skip_if_unsupported()
+
+    import flashinfer
+    from flashinfer.cute_dsl.attention import cute_dsl_mla_decode
+
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+
+    num_heads = 128
+    latent_dim = 512
+    rope_dim = 64
+    q_len = 1
+    logical_dim = latent_dim + rope_dim
+    softmax_scale = 1.0 / (latent_dim**0.5)
+
+    query = (
+        torch.randn(
+            batch_size,
+            q_len,
+            num_heads,
+            logical_dim,
+            dtype=torch.float16,
+            device=device,
+        )
+        * 0.1
+    ).to(torch.float8_e4m3fn)
+
+    pages_per_batch = (seq_len_k + page_size - 1) // page_size
+    total_pages = pages_per_batch * batch_size + 2
+    kv_source = (
+        torch.randn(
+            total_pages * page_size,
+            logical_dim,
+            dtype=torch.float16,
+            device=device,
+        )
+        * 0.1
+    )
+
+    # Use a non-unit, non-power-of-two scale so the in-kernel path also
+    # exercises the FP32 global-scale input.
+    kv_scale = torch.tensor([0.0037], dtype=torch.float32, device=device)
+    kv_packed, kv_sf = flashinfer.nvfp4_kv_quantize(kv_source, kv_scale)
+    kv_dequant_fp8 = flashinfer.nvfp4_kv_dequantize(
+        kv_packed,
+        kv_sf,
+        kv_scale,
+        output_dtype=torch.float16,
+    ).to(torch.float8_e4m3fn)
+
+    kv_packed = kv_packed.view(total_pages, page_size, logical_dim // 2)
+    kv_sf = kv_sf.view(total_pages, page_size, logical_dim // 16)
+    kv_dequant_fp8 = kv_dequant_fp8.view(total_pages, page_size, logical_dim)
+    if (
+        not is_var_seq
+        and page_size == 32
+        and seq_len_k == 128
+        and batch_size == 1
+        and hasattr(torch, "float4_e2m1fn_x2")
+    ):
+        # The ABI also accepts PyTorch's semantic packed-FP4 dtype; it has
+        # the same one-byte storage shape as the quantizer's uint8 output.
+        kv_packed = kv_packed.view(torch.float4_e2m1fn_x2)
+
+    # One packed nibble plus one E4M3 scale per 16 values: 9/16 of FP8.
+    logical_fp8_bytes = total_pages * page_size * logical_dim
+    assert kv_packed.nbytes + kv_sf.nbytes == logical_fp8_bytes * 9 // 16
+
+    block_tables = torch.arange(
+        batch_size * pages_per_batch,
+        dtype=torch.int32,
+        device=device,
+    ).view(batch_size, pages_per_batch)
+    if is_var_seq:
+        seq_lens = torch.tensor(
+            [max(1, seq_len_k - 1 - i * 17) for i in range(batch_size)],
+            dtype=torch.int32,
+            device=device,
+        )
+        # Exercise the accepted singleton-head cache representation together
+        # with variable, non-tile-aligned sequence lengths.
+        kv_packed = kv_packed.unsqueeze(1)
+        kv_sf = kv_sf.unsqueeze(1)
+        kv_dequant_fp8 = kv_dequant_fp8.unsqueeze(1)
+    else:
+        seq_lens = torch.full(
+            (batch_size,), seq_len_k, dtype=torch.int32, device=device
+        )
+    workspace = torch.empty(256 * 1024 * 1024, dtype=torch.int8, device=device)
+
+    common_args = dict(
+        query=query,
+        workspace_buffer=workspace,
+        kv_lora_rank=latent_dim,
+        qk_rope_head_dim=rope_dim,
+        block_tables=block_tables,
+        seq_lens=seq_lens,
+        max_seq_len=int(seq_lens.max().item()),
+        softmax_scale=softmax_scale,
+        output_scale=1.0,
+        is_var_seq=is_var_seq,
+    )
+    out_nvfp4 = cute_dsl_mla_decode(
+        kv_cache=kv_packed,
+        kv_cache_sf=kv_sf,
+        kv_scale=kv_scale,
+        cute_dsl_impl="auto",
+        **common_args,
+    )
+    out_fp8 = cute_dsl_mla_decode(
+        kv_cache=kv_dequant_fp8,
+        cute_dsl_impl="modular",
+        **common_args,
+    )
+
+    torch.testing.assert_close(
+        out_nvfp4.to(torch.float32),
+        out_fp8.to(torch.float32),
+        atol=0,
+        rtol=0,
+    )
+
+    if not is_var_seq and page_size == 64 and seq_len_k == 128 and batch_size == 1:
+        # Pin the stateful plan()/run() API in one representative case; the
+        # grid above already covers the standalone dispatch and kernel shapes.
+        from flashinfer.cute_dsl.attention.wrappers.batch_mla import (
+            BatchMLADecodeCuteDSLWrapper,
+        )
+
+        wrapper = BatchMLADecodeCuteDSLWrapper(workspace)
+        wrapper.plan(
+            kv_lora_rank=latent_dim,
+            qk_rope_head_dim=rope_dim,
+            num_heads=num_heads,
+            page_size=page_size,
+            q_dtype=query.dtype,
+            out_dtype=out_nvfp4.dtype,
+            is_var_seq=is_var_seq,
+            kv_dtype=kv_packed.dtype,
+        )
+        out_wrapper = wrapper.run(
+            q=query,
+            kv_cache=kv_packed,
+            kv_cache_sf=kv_sf,
+            kv_scale=kv_scale,
+            block_tables=block_tables,
+            seq_lens=seq_lens,
+            max_seq_len=seq_len_k,
+            softmax_scale=softmax_scale,
+        )
+        torch.testing.assert_close(out_wrapper, out_nvfp4, atol=0, rtol=0)
+
+
 # ---------------------------------------------------------------------------
 #  Variant tests: score_mod, update_statistics, transform_output
 # ---------------------------------------------------------------------------

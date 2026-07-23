@@ -21,7 +21,11 @@ import cutlass.pipeline as pipeline
 from cutlass.pipeline import Agent, CooperativeGroup, PipelineProducer, PipelineConsumer
 
 from .warp_schedule import WarpSchedule
-from .mla_warp_schedule import MLAWarpSchedule, MLAWarpScheduleFP8
+from .mla_warp_schedule import (
+    MLAWarpSchedule,
+    MLAWarpScheduleFP8,
+    MLAWarpScheduleNVFP4,
+)
 
 
 class PipelineType(enum.Enum):
@@ -512,6 +516,85 @@ def make_mla_fp8_topology(
                 producer_warp_ids=load_v,
                 consumer_warp_ids=mma,
                 tx_count_key="vc",
+            ),
+            PipelineEdge(
+                "mma_s",
+                PipelineType.UMMA_ASYNC,
+                stages=mma_s_stages,
+                producer_warp_ids=mma,
+                consumer_warp_ids=compute,
+                cluster_scale=cluster_scale,
+            ),
+            PipelineEdge(
+                "p_mma",
+                PipelineType.ASYNC_UMMA,
+                stages=p_mma_stages,
+                producer_warp_ids=compute,
+                consumer_warp_ids=mma,
+                cluster_scale=cluster_scale,
+            ),
+            PipelineEdge(
+                "p_cor",
+                PipelineType.ASYNC,
+                stages=p_cor_stages,
+                producer_warp_ids=compute,
+                consumer_warp_ids=correction,
+            ),
+            PipelineEdge(
+                "mma_o",
+                PipelineType.UMMA_ASYNC,
+                stages=mma_o_stages,
+                producer_warp_ids=mma,
+                consumer_warp_ids=correction,
+                cluster_scale=cluster_scale,
+            ),
+        ]
+    )
+
+
+def make_mla_nvfp4_topology(
+    schedule: MLAWarpScheduleNVFP4,
+    load_q_stages: int = 1,
+    load_k_stages: int = 1,
+    load_v_stages: int = 1,
+    mma_s_stages: int = 2,
+    p_mma_stages: int = 2,
+    p_cor_stages: int = 2,
+    mma_o_stages: int = 2,
+    cluster_scale: int = 2,
+) -> PipelineTopology:
+    """Pipeline graph for FP8-query MLA with direct NVFP4 KV expansion."""
+    s = schedule
+    q_load = (s.load_tma_q_warp_id,)
+    mma = (s.mma_warp_id,)
+    compute = s.compute_warp_ids
+    correction = s.correction_warp_ids
+
+    return PipelineTopology(
+        edges=[
+            PipelineEdge(
+                "load_q",
+                PipelineType.TMA_UMMA,
+                stages=load_q_stages,
+                producer_warp_ids=q_load,
+                consumer_warp_ids=mma,
+                tx_count_key="q",
+            ),
+            PipelineEdge(
+                "load_k",
+                PipelineType.ASYNC_UMMA,
+                stages=load_k_stages,
+                producer_warp_ids=s.dequant_k_warp_ids,
+                consumer_warp_ids=mma,
+                cluster_scale=cluster_scale,
+            ),
+            PipelineEdge(
+                "load_v",
+                PipelineType.ASYNC_UMMA,
+                stages=load_v_stages,
+                producer_warp_ids=s.dequant_v_warp_ids,
+                consumer_warp_ids=mma,
+                cluster_scale=cluster_scale,
             ),
             PipelineEdge(
                 "mma_s",

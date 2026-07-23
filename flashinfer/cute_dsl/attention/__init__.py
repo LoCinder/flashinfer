@@ -24,6 +24,7 @@ from .pipeline_topology import (
     make_prefill_topology,
     make_mla_topology,
     make_mla_fp8_topology,
+    make_mla_nvfp4_topology,
 )
 from .mainloop_spec import (
     MainloopSpec,
@@ -31,6 +32,7 @@ from .mainloop_spec import (
     MLAMainloopSpec,
     make_mla_mainloop_spec,
     make_mla_fp8_mainloop_spec,
+    make_mla_nvfp4_mainloop_spec,
 )
 from .fusion.mask import MaskType
 from .fusion.variant import (
@@ -58,6 +60,8 @@ from .mla_warp_schedule import (
     MLA_DECODE_SCHEDULE,
     MLAWarpScheduleFP8,
     MLA_DECODE_FP8_SCHEDULE,
+    MLAWarpScheduleNVFP4,
+    MLA_DECODE_NVFP4_SCHEDULE,
 )
 from .scheduler.mla_persistent import (
     MLAStaticTileScheduler,
@@ -83,7 +87,8 @@ from .wrappers.batch_decode import (
 
 # MLA decode is reached via a dispatcher that picks the modular or monolithic
 # implementation based on the cute_dsl_impl= kwarg (default "auto" = pick
-# monolithic, auto-promote to modular on modular-only features like sinks).
+# monolithic, auto-promote to modular on modular-only features like sinks or
+# packed NVFP4 KV).
 # See mla_dispatch.py for the full selection contract.  The modular and
 # monolithic standalone functions remain importable from their original
 # locations for tests/benchmarks that need to bypass the dispatcher.

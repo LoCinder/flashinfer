@@ -168,3 +168,76 @@ class MLAWarpScheduleFP8:
 
 
 MLA_DECODE_FP8_SCHEDULE = MLAWarpScheduleFP8()
+
+
+@dataclass(frozen=True)
+class MLAWarpScheduleNVFP4:
+    """Warp assignment for FP8-query MLA with an NVFP4 KV cache.
+
+    Direct global-to-register loads avoid a second packed staging buffer in
+    shared memory.  Three warps expand the K tile and three expand the V tile
+    concurrently, then publish the original FP8 SMEM operands to the MMA warp.
+    """
+
+    compute_warp_ids: Tuple[int, ...] = (0, 1, 2, 3)
+    correction_warp_ids: Tuple[int, ...] = (4, 5, 6, 7)
+    mma_warp_id: int = 8
+    load_tma_q_warp_id: int = 9
+    dequant_k_warp_ids: Tuple[int, ...] = (10, 11, 12)
+    dequant_v_warp_ids: Tuple[int, ...] = (13, 14, 15)
+    empty_warp_ids: Tuple[int, ...] = ()
+
+    softmax_reg_num: int = 192
+    correction_reg_num: int = 192
+    other_reg_num: int = 48
+
+    threads_per_warp: int = 32
+
+    tmem_ptr_sync_bar_id: int = 1
+    softmax_exchange_bar_id: int = 2
+    epilogue_exchange_bar_id: int = 3
+
+    @property
+    def all_warp_ids(self) -> Tuple[int, ...]:
+        return (
+            *self.compute_warp_ids,
+            *self.correction_warp_ids,
+            self.mma_warp_id,
+            self.load_tma_q_warp_id,
+            *self.dequant_k_warp_ids,
+            *self.dequant_v_warp_ids,
+            *self.empty_warp_ids,
+        )
+
+    @property
+    def num_warps(self) -> int:
+        return len(self.all_warp_ids)
+
+    @property
+    def threads_per_cta(self) -> int:
+        return self.threads_per_warp * self.num_warps
+
+    @property
+    def num_compute_warps(self) -> int:
+        return len(self.compute_warp_ids)
+
+    def make_named_barriers(self) -> Tuple[pipeline.NamedBarrier, ...]:
+        n_compute = self.num_compute_warps
+        tpw = self.threads_per_warp
+        return (
+            pipeline.NamedBarrier(
+                barrier_id=self.tmem_ptr_sync_bar_id,
+                num_threads=tpw + tpw * n_compute * 2,
+            ),
+            pipeline.NamedBarrier(
+                barrier_id=self.softmax_exchange_bar_id,
+                num_threads=tpw * n_compute,
+            ),
+            pipeline.NamedBarrier(
+                barrier_id=self.epilogue_exchange_bar_id,
+                num_threads=tpw * n_compute,
+            ),
+        )
+
+
+MLA_DECODE_NVFP4_SCHEDULE = MLAWarpScheduleNVFP4()

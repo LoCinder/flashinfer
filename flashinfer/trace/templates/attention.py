@@ -3793,6 +3793,8 @@ def _cute_dsl_batch_mla_run_reference(
     softmax_scale,
     output_scale: float = 1.0,
     out=None,
+    kv_cache_sf=None,
+    kv_scale=None,
     **_unused,
 ):
     """Reference for CuteDslBatchMLAPagedAttentionWrapper.run.
@@ -3805,6 +3807,21 @@ def _cute_dsl_batch_mla_run_reference(
     B, q_len, H, D_qk = q.shape
     if kv_cache.dim() == 4:
         kv_cache = kv_cache.squeeze(1)
+    if kv_cache_sf is not None:
+        if kv_scale is None:
+            raise ValueError("NVFP4 reference requires kv_scale")
+        if kv_cache_sf.dim() == 4:
+            kv_cache_sf = kv_cache_sf.squeeze(1)
+        import flashinfer
+
+        storage_shape = kv_cache.shape
+        kv_cache = flashinfer.nvfp4_kv_dequantize(
+            kv_cache.reshape(-1, storage_shape[-1]),
+            kv_cache_sf.reshape(-1, kv_cache_sf.shape[-1]),
+            kv_scale,
+            output_dtype=torch.float16,
+        ).to(q.dtype)
+        kv_cache = kv_cache.view(storage_shape[0], storage_shape[1], D_qk)
     page_size = kv_cache.shape[1]
     kv_lora_rank = D_qk - 64
     out_shape = (B, q_len, H, kv_lora_rank)
@@ -3846,13 +3863,29 @@ cute_dsl_batch_mla_run_trace = TraceTemplate(
         "kv_lora_rank": Var(description="head_dim_qk - qk_rope_head_dim."),
         "num_pages": Var(),
         "page_size": Const(abbrev="ps"),
+        "kv_storage_dim": Var(
+            description="head_dim_qk for dense KV, head_dim_qk / 2 for NVFP4."
+        ),
+        "kv_scale_dim": Var(description="head_dim_qk / 16 for NVFP4."),
+        "scalar": Var(description="Global NVFP4 scale tensor length, normally 1."),
         "max_pages_per_seq": Var(),
     },
     inputs={
         "q": Tensor(
             ["batch_size", "q_len_per_request", "num_heads", "head_dim_qk"],
         ),
-        "kv_cache": Tensor(["num_pages", "page_size", "head_dim_qk"]),
+        "kv_cache": Tensor(["num_pages", "page_size", "kv_storage_dim"]),
+        "kv_cache_sf": Tensor(
+            ["num_pages", "page_size", "kv_scale_dim"],
+            optional=True,
+            description="Linear E4M3 scales for packed NVFP4 KV.",
+        ),
+        "kv_scale": Tensor(
+            ["scalar"],
+            dtype="float32",
+            optional=True,
+            description="Global FP32 dequantization scale for packed NVFP4 KV.",
+        ),
         "block_tables": Tensor(["batch_size", "max_pages_per_seq"], dtype="int32"),
         "seq_lens": Tensor(["batch_size"], dtype="int32"),
         "max_seq_len": Scalar("int32"),

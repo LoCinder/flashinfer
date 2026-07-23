@@ -9,7 +9,8 @@ controlled by the ``cute_dsl_impl`` kwarg, with three valid values:
 
 * ``"auto"`` (default) — library picks the right implementation.
   Monolithic by default, automatically promoted to modular when the call
-  uses a feature monolithic doesn't support (currently: ``sinks``).
+  uses a feature monolithic doesn't support (currently: ``sinks`` or
+  packed NVFP4 KV).
 * ``"modular"`` — strict.  Always run the modular implementation.
 * ``"monolithic"`` — strict.  Always run the monolithic implementation;
   raise :class:`ValueError` if the call uses any modular-only feature.
@@ -44,7 +45,7 @@ _logged_impls: set[str] = set()
 #
 # Add new entries here as more variants are exposed through the standalone
 # signature.
-MODULAR_ONLY_KWARGS = ("sinks",)
+MODULAR_ONLY_KWARGS = ("sinks", "kv_cache_sf", "kv_scale")
 
 
 def _has_modular_only_feature(kwargs: dict) -> Optional[str]:
@@ -89,7 +90,7 @@ def cute_dsl_mla_decode(*args, cute_dsl_impl: str = "auto", **kwargs):
     Forwards all positional and keyword arguments verbatim to the underlying
     implementation. See
     :func:`flashinfer.cute_dsl.attention.wrappers.batch_mla.cute_dsl_mla_decode`
-    (modular, supports ``sinks=``) and
+    (modular, supports ``sinks=`` and packed NVFP4 KV) and
     :func:`flashinfer.cute_dsl.attention.monolithic.mla_decode.cute_dsl_mla_decode`
     (monolithic, no variant support) — their signatures are otherwise
     identical.
@@ -99,10 +100,10 @@ def cute_dsl_mla_decode(*args, cute_dsl_impl: str = "auto", **kwargs):
     cute_dsl_impl : str, default ``"auto"``
         ``"auto"`` (default) lets the dispatcher pick: monolithic by
         default, modular when the call uses a modular-only feature
-        (currently ``sinks``).  ``"modular"`` and ``"monolithic"`` are
-        strict — the dispatcher will not silently switch implementations,
-        and ``"monolithic"`` raises :class:`ValueError` if the call uses
-        a modular-only feature.
+        (currently ``sinks`` or packed NVFP4 KV). ``"modular"`` and
+        ``"monolithic"`` are strict — the dispatcher will not silently
+        switch implementations, and ``"monolithic"`` raises
+        :class:`ValueError` if the call uses a modular-only feature.
     """
     impl = _resolve_impl(requested=cute_dsl_impl, kwargs=kwargs)
 

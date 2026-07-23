@@ -35,6 +35,8 @@ from ..mla_decode import BlackwellMultiLatentAttentionForward
 from ..mla_decode_fp8 import BlackwellMultiLatentAttentionForwardFP8
 from ..mla_config import MLAConfig
 
+_TORCH_FP4_DTYPE = getattr(torch, "float4_e2m1fn_x2", None)
+
 
 # ---------------------------------------------------------------------------
 # Cached helpers (deterministic for the same args ⇒ safe to @functools.cache)
@@ -114,6 +116,9 @@ def _make_mla_fake_tensors(
     cutlass_out_dtype,
     is_workspace_size_zero: bool,
     is_var_split_kv: bool,
+    use_nvfp4: bool,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
 ):
     """Create fake tensors for MLA kernel compilation (shared by all paths)."""
     sym_heads = cute.sym_int()
@@ -138,18 +143,46 @@ def _make_mla_fake_tensors(
         stride=(cute.sym_int(), cute.sym_int(), cute.sym_int(), 1),
         assumed_align=16,
     )
+    # TVM-FFI sees torch.float4_e2m1fn_x2 as one packed byte per tensor
+    # element.  Keep the public ABI byte-addressed and recast to logical
+    # Float4 inside the kernel, where the last dimension is expanded by 2.
+    kv_storage_dtype = cutlass.Uint8 if use_nvfp4 else cutlass_dtype
+    latent_shape = kv_lora_rank // 2 if use_nvfp4 else sym_latent
+    rope_shape = qk_rope_head_dim // 2 if use_nvfp4 else sym_rope
     c_latent_fake = cute.runtime.make_fake_tensor(
-        cutlass_dtype,
-        (sym_kv_batch, sym_seq_kv, sym_latent),
+        kv_storage_dtype,
+        (sym_kv_batch, sym_seq_kv, latent_shape),
         stride=(cute.sym_int(), cute.sym_int(), 1),
         assumed_align=16,
     )
     c_rope_fake = cute.runtime.make_fake_tensor(
-        cutlass_dtype,
-        (sym_kv_batch, sym_seq_kv, sym_rope),
+        kv_storage_dtype,
+        (sym_kv_batch, sym_seq_kv, rope_shape),
         stride=(cute.sym_int(), cute.sym_int(), 1),
         assumed_align=16,
     )
+    if use_nvfp4:
+        c_latent_sf_fake = cute.runtime.make_fake_tensor(
+            cutlass.Float8E4M3FN,
+            (sym_kv_batch, sym_seq_kv, kv_lora_rank // 16),
+            stride=(cute.sym_int(), cute.sym_int(), 1),
+            assumed_align=16,
+        )
+        c_rope_sf_fake = cute.runtime.make_fake_tensor(
+            cutlass.Float8E4M3FN,
+            (sym_kv_batch, sym_seq_kv, qk_rope_head_dim // 16),
+            stride=(cute.sym_int(), cute.sym_int(), 1),
+            assumed_align=16,
+        )
+        kv_scale_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Float32,
+            (1,),
+            assumed_align=16,
+        )
+    else:
+        c_latent_sf_fake = None
+        c_rope_sf_fake = None
+        kv_scale_fake = None
     page_table_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
         (sym_batch, sym_page_count),
@@ -195,6 +228,9 @@ def _make_mla_fake_tensors(
         q_rope_fake,
         c_latent_fake,
         c_rope_fake,
+        c_latent_sf_fake,
+        c_rope_sf_fake,
+        kv_scale_fake,
         page_table_fake,
         o_fake,
         lse_fake,
@@ -214,6 +250,7 @@ def _make_mla_config(
     is_var_split_kv: bool,
     enable_pdl: bool,
     is_fp8: bool,
+    use_nvfp4: bool,
 ) -> MLAConfig:
     """Create an MLAConfig with standard tiler settings."""
     cluster_shape_mnk = (2, 1, 1)
@@ -234,7 +271,10 @@ def _make_mla_config(
         is_var_split_kv=is_var_split_kv,
         enable_pdl=enable_pdl,
         is_fp8=is_fp8,
+        is_nvfp4=use_nvfp4,
         mma_o_stage=2 if is_fp8 else 1,
+        load_k_stage=1 if use_nvfp4 else 3,
+        load_v_stage=1 if use_nvfp4 else 2,
     )
 
 
@@ -253,6 +293,7 @@ def _compile_mla_kernel(
     enable_pdl: bool = False,
     variant: Optional[AttentionVariant] = None,
     params_shape: Optional[tuple] = None,
+    use_nvfp4: bool = False,
 ) -> Callable:
     """Compile and cache an MLA decode kernel (standard or variant).
 
@@ -290,6 +331,7 @@ def _compile_mla_kernel(
         is_var_split_kv,
         enable_pdl,
         is_fp8,
+        use_nvfp4,
     )
 
     kernel_obj = (
@@ -303,12 +345,18 @@ def _compile_mla_kernel(
         cutlass_out_dtype,
         is_workspace_size_zero,
         is_var_split_kv,
+        use_nvfp4,
+        kv_lora_rank,
+        qk_rope_head_dim,
     )
     (
         q_latent_fake,
         q_rope_fake,
         c_latent_fake,
         c_rope_fake,
+        c_latent_sf_fake,
+        c_rope_sf_fake,
+        kv_scale_fake,
         page_table_fake,
         o_fake,
         lse_fake,
@@ -330,12 +378,7 @@ def _compile_mla_kernel(
 
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
-    compiled_kernel = cute.compile(
-        kernel_obj,
-        q_latent_fake,
-        q_rope_fake,
-        c_latent_fake,
-        c_rope_fake,
+    common_compile_args = (
         page_table_fake,
         o_fake,
         lse_fake,
@@ -347,8 +390,30 @@ def _compile_mla_kernel(
         Float32(1.0),  # output_scale placeholder
         params_fake,
         stream_fake,
-        options="--enable-tvm-ffi --opt-level 2",
     )
+    if is_fp8:
+        compiled_kernel = cute.compile(
+            kernel_obj,
+            q_latent_fake,
+            q_rope_fake,
+            c_latent_fake,
+            c_rope_fake,
+            c_latent_sf_fake,
+            c_rope_sf_fake,
+            kv_scale_fake,
+            *common_compile_args,
+            options="--enable-tvm-ffi --opt-level 2",
+        )
+    else:
+        compiled_kernel = cute.compile(
+            kernel_obj,
+            q_latent_fake,
+            q_rope_fake,
+            c_latent_fake,
+            c_rope_fake,
+            *common_compile_args,
+            options="--enable-tvm-ffi --opt-level 2",
+        )
 
     return compiled_kernel
 
@@ -399,6 +464,7 @@ class BatchMLADecodeCuteDSLWrapper:
         is_var_seq: bool = True,
         enable_pdl: Optional[bool] = None,
         variant: Optional[AttentionVariant] = None,
+        kv_dtype: Optional[torch.dtype] = None,
     ) -> None:
         """Compile (or retrieve cached) MLA decode kernel for the given config.
 
@@ -423,12 +489,30 @@ class BatchMLADecodeCuteDSLWrapper:
         variant : Optional[AttentionVariant]
             Attention variant (ALiBi, SoftCapping, AttentionWithSink, etc.).
             None uses standard softmax attention.
+        kv_dtype : Optional[torch.dtype]
+            KV storage dtype. Defaults to ``q_dtype``. Pass ``torch.uint8`` or
+            ``torch.float4_e2m1fn_x2`` for packed NVFP4 KV; the query must
+            remain ``torch.float8_e4m3fn``.
         """
         self._kv_lora_rank = kv_lora_rank
         self._qk_rope_head_dim = qk_rope_head_dim
         self._num_heads = num_heads
         self._page_size = page_size
         self._q_dtype = q_dtype
+        self._kv_dtype = q_dtype if kv_dtype is None else kv_dtype
+        self._use_nvfp4 = self._kv_dtype == torch.uint8 or (
+            _TORCH_FP4_DTYPE is not None and self._kv_dtype == _TORCH_FP4_DTYPE
+        )
+        if self._use_nvfp4 and q_dtype != torch.float8_e4m3fn:
+            raise ValueError(
+                "NVFP4 KV is currently supported only with an FP8 E4M3 query"
+            )
+        if not self._use_nvfp4 and self._kv_dtype != q_dtype:
+            raise ValueError(
+                "kv_dtype must match q_dtype unless it is packed NVFP4 "
+                f"(uint8 or float4_e2m1fn_x2), got q_dtype={q_dtype} and "
+                f"kv_dtype={self._kv_dtype}"
+            )
         if out_dtype is not None:
             self._o_dtype = out_dtype
         elif q_dtype == torch.float8_e4m3fn:
@@ -501,28 +585,62 @@ class BatchMLADecodeCuteDSLWrapper:
             enable_pdl=self._enable_pdl,
             variant=self._cache_variant,
             params_shape=self._params_shape,
+            use_nvfp4=self._use_nvfp4,
         )
 
     def _validate_run_inputs(
         self,
         q: torch.Tensor,
         kv_cache: torch.Tensor,
+        kv_cache_sf: Optional[torch.Tensor],
+        kv_scale: Optional[torch.Tensor],
         block_tables: torch.Tensor,
         seq_lens: torch.Tensor,
         out: Optional[torch.Tensor],
     ) -> None:
         """Check that run() inputs are consistent with the plan() configuration."""
+        if q.ndim != 4:
+            raise ValueError(
+                "q must have shape [batch, q_len, num_heads, head_dim], "
+                f"got ndim={q.ndim}"
+            )
         expected_D = self._kv_lora_rank + self._qk_rope_head_dim
         if q.shape[-1] != expected_D:
             raise ValueError(
                 f"q.shape[-1]={q.shape[-1]} does not match the planned "
                 f"kv_lora_rank + qk_rope_head_dim = {expected_D}"
             )
+        if q.shape[2] != self._num_heads:
+            raise ValueError(
+                f"q.shape[2]={q.shape[2]} does not match the planned "
+                f"num_heads={self._num_heads}"
+            )
         if q.dtype != self._q_dtype:
             raise ValueError(
                 f"q.dtype={q.dtype} does not match the planned q_dtype={self._q_dtype}"
             )
-        if kv_cache.dtype != self._q_dtype:
+        if self._use_nvfp4:
+            is_fp4_storage = kv_cache.dtype == torch.uint8 or (
+                _TORCH_FP4_DTYPE is not None and kv_cache.dtype == _TORCH_FP4_DTYPE
+            )
+            if not is_fp4_storage:
+                raise ValueError(
+                    "packed NVFP4 kv_cache must have dtype torch.uint8 or "
+                    f"torch.float4_e2m1fn_x2, got {kv_cache.dtype}"
+                )
+            if kv_cache_sf is None or kv_scale is None:
+                raise ValueError("NVFP4 KV requires kv_cache_sf and kv_scale")
+            if kv_cache_sf.dtype not in {
+                torch.uint8,
+                torch.float8_e4m3fn,
+            }:
+                raise ValueError(
+                    "kv_cache_sf must contain E4M3 bytes "
+                    f"(uint8 or float8_e4m3fn), got {kv_cache_sf.dtype}"
+                )
+            if kv_scale.dtype != torch.float32 or kv_scale.numel() != 1:
+                raise ValueError("kv_scale must be a one-element float32 CUDA tensor")
+        elif kv_cache.dtype != self._q_dtype:
             raise ValueError(
                 f"kv_cache.dtype={kv_cache.dtype} does not match the planned "
                 f"q_dtype={self._q_dtype}"
@@ -544,6 +662,8 @@ class BatchMLADecodeCuteDSLWrapper:
         softmax_scale: float,
         output_scale: float = 1.0,
         out: Optional[torch.Tensor] = None,
+        kv_cache_sf: Optional[torch.Tensor] = None,
+        kv_scale: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run the MLA decode kernel.
 
@@ -565,6 +685,11 @@ class BatchMLADecodeCuteDSLWrapper:
             Scale factor applied to the output.
         out : Optional[torch.Tensor]
             Pre-allocated output [B, q_len, H, kv_lora_rank].
+        kv_cache_sf : Optional[torch.Tensor]
+            Linear E4M3 block scales, shape
+            ``[num_pages, page_size, D_total / 16]``. Required for NVFP4.
+        kv_scale : Optional[torch.Tensor]
+            One-element FP32 global dequantization scale. Required for NVFP4.
 
         Returns
         -------
@@ -574,7 +699,15 @@ class BatchMLADecodeCuteDSLWrapper:
         if self._compiled_kernel is None:
             raise RuntimeError("Call plan() before run().")
 
-        self._validate_run_inputs(q, kv_cache, block_tables, seq_lens, out)
+        self._validate_run_inputs(
+            q,
+            kv_cache,
+            kv_cache_sf,
+            kv_scale,
+            block_tables,
+            seq_lens,
+            out,
+        )
 
         B, q_len, H, D_qk = q.shape
 
@@ -588,14 +721,73 @@ class BatchMLADecodeCuteDSLWrapper:
             kv_cache = kv_cache.squeeze(1)
         elif kv_cache.dim() != 3:
             raise ValueError(f"kv_cache must be 3D or 4D, got ndim={kv_cache.dim()}")
+        if kv_cache.shape[1] != self._page_size:
+            raise ValueError(
+                f"kv_cache page_size={kv_cache.shape[1]} does not match the "
+                f"planned page_size={self._page_size}"
+            )
 
         # Split query into latent and rope components
         q_latent_k = q[..., : self._kv_lora_rank]
         q_rope_k = q[..., self._kv_lora_rank :]
 
-        # KV cache slices
-        c_latent_k = kv_cache[:, :, : self._kv_lora_rank]
-        c_rope_k = kv_cache[:, :, self._kv_lora_rank :]
+        if self._use_nvfp4:
+            if kv_cache_sf.dim() == 4:
+                if kv_cache_sf.shape[1] != 1:
+                    raise ValueError(
+                        "Expected 4D kv_cache_sf shape [num_pages, 1, page_size, D/16]"
+                    )
+                kv_cache_sf = kv_cache_sf.squeeze(1)
+            elif kv_cache_sf.dim() != 3:
+                raise ValueError(
+                    f"kv_cache_sf must be 3D or 4D, got ndim={kv_cache_sf.dim()}"
+                )
+
+            expected_packed_dim = (self._kv_lora_rank + self._qk_rope_head_dim) // 2
+            expected_sf_dim = (self._kv_lora_rank + self._qk_rope_head_dim) // 16
+            if kv_cache.shape[-1] != expected_packed_dim:
+                raise ValueError(
+                    f"packed kv_cache.shape[-1]={kv_cache.shape[-1]}, "
+                    f"expected {expected_packed_dim}"
+                )
+            if kv_cache_sf.shape[-1] != expected_sf_dim:
+                raise ValueError(
+                    f"kv_cache_sf.shape[-1]={kv_cache_sf.shape[-1]}, "
+                    f"expected {expected_sf_dim}"
+                )
+            if kv_cache_sf.shape[:2] != kv_cache.shape[:2]:
+                raise ValueError(
+                    "kv_cache_sf must match kv_cache's page count and page size, "
+                    f"got {tuple(kv_cache_sf.shape[:2])} and "
+                    f"{tuple(kv_cache.shape[:2])}"
+                )
+            if (
+                kv_cache.device != q.device
+                or kv_cache_sf.device != q.device
+                or kv_scale.device != q.device
+            ):
+                raise ValueError(
+                    "q, kv_cache, kv_cache_sf, and kv_scale must be on one device"
+                )
+            if not kv_cache.is_contiguous() or not kv_cache_sf.is_contiguous():
+                raise ValueError("NVFP4 kv_cache and kv_cache_sf must be contiguous")
+
+            # Pass packed bytes through TVM-FFI.  The kernel recasts the
+            # pointer to Float4 and restores the logical last dimension.
+            kv_cache_u8 = kv_cache.view(torch.uint8)
+            kv_cache_sf_fp8 = kv_cache_sf.view(torch.float8_e4m3fn)
+            latent_packed = self._kv_lora_rank // 2
+            latent_sf = self._kv_lora_rank // 16
+            c_latent_k = kv_cache_u8[:, :, :latent_packed]
+            c_rope_k = kv_cache_u8[:, :, latent_packed:]
+            c_latent_sf_k = kv_cache_sf_fp8[:, :, :latent_sf]
+            c_rope_sf_k = kv_cache_sf_fp8[:, :, latent_sf:]
+        else:
+            c_latent_k = kv_cache[:, :, : self._kv_lora_rank]
+            c_rope_k = kv_cache[:, :, self._kv_lora_rank :]
+            c_latent_sf_k = None
+            c_rope_sf_k = None
+            kv_scale = None
 
         page_table_k = block_tables
 
@@ -634,6 +826,7 @@ class BatchMLADecodeCuteDSLWrapper:
                 enable_pdl=self._enable_pdl,
                 variant=self._cache_variant,
                 params_shape=self._params_shape,
+                use_nvfp4=self._use_nvfp4,
             )
 
         # Output buffer
@@ -655,11 +848,7 @@ class BatchMLADecodeCuteDSLWrapper:
 
         block_split_kvs = None
 
-        compiled_kernel(
-            q_latent_k,
-            q_rope_k,
-            c_latent_k,
-            c_rope_k,
+        common_kernel_args = (
             page_table_k,
             o_k,
             lse_k,
@@ -671,6 +860,25 @@ class BatchMLADecodeCuteDSLWrapper:
             Float32(output_scale),
             self._params_torch if self._has_params else None,
         )
+        if self._q_dtype == torch.float8_e4m3fn:
+            compiled_kernel(
+                q_latent_k,
+                q_rope_k,
+                c_latent_k,
+                c_rope_k,
+                c_latent_sf_k,
+                c_rope_sf_k,
+                kv_scale,
+                *common_kernel_args,
+            )
+        else:
+            compiled_kernel(
+                q_latent_k,
+                q_rope_k,
+                c_latent_k,
+                c_rope_k,
+                *common_kernel_args,
+            )
 
         return out
 
@@ -698,6 +906,8 @@ def cute_dsl_mla_decode(
     lse: Optional[torch.Tensor] = None,
     return_lse: bool = False,
     sinks: Optional[torch.Tensor] = None,
+    kv_cache_sf: Optional[torch.Tensor] = None,
+    kv_scale: Optional[torch.Tensor] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """CuTe DSL MLA decode kernel for Blackwell SM100 (modular variant).
 
@@ -706,7 +916,9 @@ def cute_dsl_mla_decode(
     query : torch.Tensor
         [B, q_len, H, D_qk] where D_qk = kv_lora_rank + qk_rope_head_dim
     kv_cache : torch.Tensor
-        [num_pages, page_size, D_ckv + D_kpe] (3D) or [num_pages, 1, page_size, D_ckv + D_kpe] (4D)
+        Dense KV has shape ``[num_pages, page_size, D_ckv + D_kpe]``.
+        Packed NVFP4 KV has half that last dimension. Both forms also accept
+        a singleton head axis: ``[num_pages, 1, page_size, storage_dim]``.
     workspace_buffer : torch.Tensor
         Pre-allocated workspace buffer (int8 or uint8). Required size depends on batch size
         and split_kv (auto-computed from B, q_len, and number of SMs):
@@ -753,9 +965,13 @@ def cute_dsl_mla_decode(
         KV tile (modular-only feature, implemented via the
         ``AttentionWithSink`` variant).  Shape ``(num_qo_heads,)``; will be
         cast to float32 internally.  When ``None`` (default), runs standard
-        softmax attention.  Kept as the last parameter so the modular
-        signature is a strict prefix-extension of the monolithic one (lets
-        ``mla_dispatch._impl`` assignment type-check across both branches).
+        softmax attention.
+    kv_cache_sf : Optional[torch.Tensor], default=None
+        Linear E4M3 scales for packed NVFP4 KV, with shape
+        ``[num_pages, page_size, (D_ckv + D_kpe) / 16]``.  Supplying this
+        together with ``kv_scale`` selects the modular NVFP4 path.
+    kv_scale : Optional[torch.Tensor], default=None
+        One-element FP32 global dequantization scale for packed NVFP4 KV.
 
     Returns
     -------
@@ -766,9 +982,31 @@ def cute_dsl_mla_decode(
     assert query.dtype in supported_dtypes, (
         f"cute_dsl_mla_decode only supports {supported_dtypes}, got {query.dtype}"
     )
-    assert kv_cache.dtype == query.dtype, (
-        f"kv_cache dtype {kv_cache.dtype} must match query dtype {query.dtype}"
-    )
+    use_nvfp4 = kv_cache_sf is not None or kv_scale is not None
+    if use_nvfp4:
+        if kv_cache_sf is None or kv_scale is None:
+            raise ValueError("NVFP4 KV requires both kv_cache_sf and kv_scale")
+        if query.dtype != torch.float8_e4m3fn:
+            raise ValueError("NVFP4 KV currently requires an FP8 E4M3 query")
+        is_fp4_storage = kv_cache.dtype == torch.uint8 or (
+            _TORCH_FP4_DTYPE is not None and kv_cache.dtype == _TORCH_FP4_DTYPE
+        )
+        if not is_fp4_storage:
+            raise ValueError(
+                "packed NVFP4 kv_cache must have dtype torch.uint8 or "
+                f"torch.float4_e2m1fn_x2, got {kv_cache.dtype}"
+            )
+        if kv_cache_sf.dtype not in {torch.uint8, torch.float8_e4m3fn}:
+            raise ValueError(
+                "kv_cache_sf must contain linear E4M3 bytes "
+                f"(uint8 or float8_e4m3fn), got {kv_cache_sf.dtype}"
+            )
+        if kv_scale.dtype != torch.float32 or kv_scale.numel() != 1:
+            raise ValueError("kv_scale must be a one-element float32 CUDA tensor")
+    elif kv_cache.dtype != query.dtype:
+        raise ValueError(
+            f"kv_cache dtype {kv_cache.dtype} must match query dtype {query.dtype}"
+        )
     B, q_len, H, D_qk = query.shape
     assert D_qk == kv_lora_rank + qk_rope_head_dim
 
@@ -798,9 +1036,59 @@ def cute_dsl_mla_decode(
     q_latent_k = query[..., :kv_lora_rank]
     q_rope_k = query[..., kv_lora_rank:]
 
-    # KV cache slices
-    c_latent_k = kv_cache[:, :, :kv_lora_rank]
-    c_rope_k = kv_cache[:, :, kv_lora_rank:]
+    # KV cache slices.  NVFP4 stays packed in global memory and is expanded
+    # directly into the existing FP8 MMA operand tiles inside the kernel.
+    if use_nvfp4:
+        if kv_cache_sf.dim() == 4:
+            if kv_cache_sf.shape[1] != 1:
+                raise ValueError(
+                    "Expected 4D kv_cache_sf shape [num_pages, 1, page_size, D/16]"
+                )
+            kv_cache_sf = kv_cache_sf.squeeze(1)
+        elif kv_cache_sf.dim() != 3:
+            raise ValueError(
+                f"kv_cache_sf must be 3D or 4D, got ndim={kv_cache_sf.dim()}"
+            )
+
+        logical_dim = kv_lora_rank + qk_rope_head_dim
+        expected_packed_dim = logical_dim // 2
+        expected_sf_dim = logical_dim // 16
+        if kv_cache.shape[-1] != expected_packed_dim:
+            raise ValueError(
+                f"packed kv_cache.shape[-1]={kv_cache.shape[-1]}, "
+                f"expected {expected_packed_dim}"
+            )
+        if kv_cache_sf.shape != (
+            kv_cache.shape[0],
+            kv_cache.shape[1],
+            expected_sf_dim,
+        ):
+            raise ValueError(
+                "kv_cache_sf must have shape "
+                f"({kv_cache.shape[0]}, {kv_cache.shape[1]}, {expected_sf_dim}), "
+                f"got {tuple(kv_cache_sf.shape)}"
+            )
+        if kv_cache.device != query.device or kv_cache_sf.device != query.device:
+            raise ValueError("query, kv_cache, and kv_cache_sf must be on one device")
+        if kv_scale.device != query.device:
+            raise ValueError("kv_scale must be on the same device as query")
+        if not kv_cache.is_contiguous() or not kv_cache_sf.is_contiguous():
+            raise ValueError("NVFP4 kv_cache and kv_cache_sf must be contiguous")
+
+        kv_cache_u8 = kv_cache.view(torch.uint8)
+        kv_cache_sf_fp8 = kv_cache_sf.view(torch.float8_e4m3fn)
+        latent_packed = kv_lora_rank // 2
+        latent_sf = kv_lora_rank // 16
+        c_latent_k = kv_cache_u8[:, :, :latent_packed]
+        c_rope_k = kv_cache_u8[:, :, latent_packed:]
+        c_latent_sf_k = kv_cache_sf_fp8[:, :, :latent_sf]
+        c_rope_sf_k = kv_cache_sf_fp8[:, :, latent_sf:]
+    else:
+        c_latent_k = kv_cache[:, :, :kv_lora_rank]
+        c_rope_k = kv_cache[:, :, kv_lora_rank:]
+        c_latent_sf_k = None
+        c_rope_sf_k = None
+        kv_scale = None
 
     page_table_k = block_tables
 
@@ -926,14 +1214,11 @@ def cute_dsl_mla_decode(
         enable_pdl=enable_pdl,
         variant=variant,
         params_shape=params_shape,
+        use_nvfp4=use_nvfp4,
     )
 
     # Call the kernel
-    compiled_kernel(
-        q_latent_k,
-        q_rope_k,
-        c_latent_k,
-        c_rope_k,
+    common_kernel_args = (
         page_table_k,
         o_k,
         lse_k,
@@ -945,6 +1230,25 @@ def cute_dsl_mla_decode(
         Float32(output_scale),
         params_torch,  # variant params tensor (None when no variant)
     )
+    if q_dtype == torch.float8_e4m3fn:
+        compiled_kernel(
+            q_latent_k,
+            q_rope_k,
+            c_latent_k,
+            c_rope_k,
+            c_latent_sf_k,
+            c_rope_sf_k,
+            kv_scale,
+            *common_kernel_args,
+        )
+    else:
+        compiled_kernel(
+            q_latent_k,
+            q_rope_k,
+            c_latent_k,
+            c_rope_k,
+            *common_kernel_args,
+        )
 
     # `return_lse=True` is guarded above for the modular path, so we only
     # return the output tensor here.

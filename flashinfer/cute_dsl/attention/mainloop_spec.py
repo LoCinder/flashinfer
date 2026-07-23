@@ -25,6 +25,8 @@ from .mla_warp_schedule import (
     MLA_DECODE_SCHEDULE,
     MLAWarpScheduleFP8,
     MLA_DECODE_FP8_SCHEDULE,
+    MLAWarpScheduleNVFP4,
+    MLA_DECODE_NVFP4_SCHEDULE,
 )
 from .pipeline_topology import (
     PipelineTopology,
@@ -32,6 +34,7 @@ from .pipeline_topology import (
     make_prefill_topology_transform,
     make_mla_topology,
     make_mla_fp8_topology,
+    make_mla_nvfp4_topology,
 )
 
 
@@ -146,7 +149,7 @@ class MLAMainloopSpec:
     """
 
     config: MLAConfig
-    warp_schedule: Union[MLAWarpSchedule, MLAWarpScheduleFP8]
+    warp_schedule: Union[MLAWarpSchedule, MLAWarpScheduleFP8, MLAWarpScheduleNVFP4]
     pipeline_topology: PipelineTopology
 
     buffer_align_bytes: int = 1024
@@ -206,6 +209,30 @@ def make_mla_fp8_mainloop_spec(
     """
     sched = warp_schedule if warp_schedule is not None else MLA_DECODE_FP8_SCHEDULE
     topo = make_mla_fp8_topology(
+        sched,
+        load_q_stages=config.load_q_stage,
+        load_k_stages=config.load_k_stage,
+        load_v_stages=config.load_v_stage,
+        mma_s_stages=config.mma_s_stage,
+        p_mma_stages=config.p_mma_stage,
+        p_cor_stages=config.p_cor_stage,
+        mma_o_stages=config.mma_o_stage,
+        cluster_scale=config.cluster_shape_mnk[0],
+    )
+    return MLAMainloopSpec(
+        config=config,
+        warp_schedule=sched,
+        pipeline_topology=topo,
+    )
+
+
+def make_mla_nvfp4_mainloop_spec(
+    config: MLAConfig,
+    warp_schedule: MLAWarpScheduleNVFP4 | None = None,
+) -> MLAMainloopSpec:
+    """Create the direct-expand NVFP4 MLA mainloop specification."""
+    sched = warp_schedule if warp_schedule is not None else MLA_DECODE_NVFP4_SCHEDULE
+    topo = make_mla_nvfp4_topology(
         sched,
         load_q_stages=config.load_q_stage,
         load_k_stages=config.load_k_stage,

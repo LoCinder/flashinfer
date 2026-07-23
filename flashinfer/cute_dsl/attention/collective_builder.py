@@ -24,7 +24,11 @@ from cutlass.cute.nvgpu import OperandMajorMode
 import cutlass.cute.nvgpu.cpasync as cpasync
 
 from .mainloop_spec import MainloopSpec, MLAMainloopSpec
-from .mla_warp_schedule import MLAWarpSchedule, MLAWarpScheduleFP8
+from .mla_warp_schedule import (
+    MLAWarpSchedule,
+    MLAWarpScheduleFP8,
+    MLAWarpScheduleNVFP4,
+)
 
 
 def build_fmha_launch_params(
@@ -574,7 +578,7 @@ def build_mla_launch_params(
 
 def build_mla_fp8_launch_params(
     mainloop: MLAMainloopSpec,
-    schedule: MLAWarpScheduleFP8,
+    schedule: MLAWarpScheduleFP8 | MLAWarpScheduleNVFP4,
     q_latent: cute.Tensor,
     q_rope: cute.Tensor,
     c_latent: cute.Tensor,
@@ -770,39 +774,46 @@ def build_mla_fp8_launch_params(
         cta_layout_vmnk.shape,
     )
 
-    kc_smem_layout = cute.select(kc_latent_smem_layout_for_tma, mode=[0])
-    tma_atom_c_latent, tma_tensor_c_latent = make_paged_tiled_tma_atom(
-        tma_load_op,
-        c_latent,
-        kc_smem_layout,
-        (config.mma_qk_tiler[1], config.mma_qk_tiler[2]),
-        qk_tiled_mma,
-        config.page_size,
-        is_k_load=True,
-    )
-    kc_rope_smem_layout = cute.select(kc_rope_smem_layout_for_tma, mode=[0])
-    tma_atom_c_rope, tma_tensor_c_rope = make_paged_tiled_tma_atom(
-        tma_load_op,
-        c_rope,
-        kc_rope_smem_layout,
-        (config.mma_qk_rope_tiler[1], config.mma_qk_rope_tiler[2]),
-        qk_tiled_mma,
-        config.page_size,
-        is_k_load=True,
-    )
-
-    vc_smem_layout = cute.select(vc_smem_layout_for_tma, mode=[0])
-    tma_atom_c_latent_transpose, tma_tensor_c_latent_transpose = (
-        make_paged_tiled_tma_atom(
+    tma_atom_c_latent = None
+    tma_tensor_c_latent = c_latent
+    tma_atom_c_rope = None
+    tma_tensor_c_rope = c_rope
+    tma_atom_c_latent_transpose = None
+    tma_tensor_c_latent_transpose = c_latent_transpose
+    if cutlass.const_expr(not config.is_nvfp4):
+        kc_smem_layout = cute.select(kc_latent_smem_layout_for_tma, mode=[0])
+        tma_atom_c_latent, tma_tensor_c_latent = make_paged_tiled_tma_atom(
             tma_load_op,
-            c_latent_transpose,
-            vc_smem_layout,
-            (config.mma_pv_tiler[1], config.mma_pv_tiler[2]),
-            pv_tiled_mma,
+            c_latent,
+            kc_smem_layout,
+            (config.mma_qk_tiler[1], config.mma_qk_tiler[2]),
+            qk_tiled_mma,
             config.page_size,
-            is_k_load=False,
+            is_k_load=True,
         )
-    )
+        kc_rope_smem_layout = cute.select(kc_rope_smem_layout_for_tma, mode=[0])
+        tma_atom_c_rope, tma_tensor_c_rope = make_paged_tiled_tma_atom(
+            tma_load_op,
+            c_rope,
+            kc_rope_smem_layout,
+            (config.mma_qk_rope_tiler[1], config.mma_qk_rope_tiler[2]),
+            qk_tiled_mma,
+            config.page_size,
+            is_k_load=True,
+        )
+
+        vc_smem_layout = cute.select(vc_smem_layout_for_tma, mode=[0])
+        tma_atom_c_latent_transpose, tma_tensor_c_latent_transpose = (
+            make_paged_tiled_tma_atom(
+                tma_load_op,
+                c_latent_transpose,
+                vc_smem_layout,
+                (config.mma_pv_tiler[1], config.mma_pv_tiler[2]),
+                pv_tiled_mma,
+                config.page_size,
+                is_k_load=False,
+            )
+        )
 
     # --- Copy sizes ---
     q_latent_copy_size = (
@@ -817,33 +828,37 @@ def build_mla_fp8_launch_params(
     )
     tma_copy_q_bytes = q_latent_copy_size + q_rope_copy_size
 
-    kc_latent_copy_size = (
-        cute.size_in_bytes(
-            k_dtype,
-            cute.select(kc_latent_smem_layout_staged, mode=[0, 1, 2]),
+    if cutlass.const_expr(config.is_nvfp4):
+        tma_copy_kc_bytes = 0
+        tma_copy_vc_bytes = 0
+    else:
+        kc_latent_copy_size = (
+            cute.size_in_bytes(
+                k_dtype,
+                cute.select(kc_latent_smem_layout_staged, mode=[0, 1, 2]),
+            )
+            * cute.size(qk_tiled_mma.thr_id.shape)
+            * config.iterations_qk_latent
         )
-        * cute.size(qk_tiled_mma.thr_id.shape)
-        * config.iterations_qk_latent
-    )
-    kc_rope_copy_size = (
-        cute.size_in_bytes(
-            k_dtype,
-            cute.select(kc_rope_smem_layout_staged, mode=[0, 1, 2]),
+        kc_rope_copy_size = (
+            cute.size_in_bytes(
+                k_dtype,
+                cute.select(kc_rope_smem_layout_staged, mode=[0, 1, 2]),
+            )
+            * cute.size(qk_tiled_mma.thr_id.shape)
+            * config.iterations_qk_rope
         )
-        * cute.size(qk_tiled_mma.thr_id.shape)
-        * config.iterations_qk_rope
-    )
-    tma_copy_kc_bytes = kc_latent_copy_size + kc_rope_copy_size
+        tma_copy_kc_bytes = kc_latent_copy_size + kc_rope_copy_size
 
-    tma_copy_vc_bytes = (
-        cute.size_in_bytes(
-            v_dtype,
-            cute.select(vc_smem_layout_staged, mode=[0, 1, 2]),
+        tma_copy_vc_bytes = (
+            cute.size_in_bytes(
+                v_dtype,
+                cute.select(vc_smem_layout_staged, mode=[0, 1, 2]),
+            )
+            * cute.size(pv_tiled_mma.thr_id.shape)
+            * config.iterations_pv_n
+            * config.iterations_pv_k
         )
-        * cute.size(pv_tiled_mma.thr_id.shape)
-        * config.iterations_pv_n
-        * config.iterations_pv_k
-    )
 
     # --- SharedStorage struct (no page-table buffer) ---
     align = mainloop.buffer_align_bytes
