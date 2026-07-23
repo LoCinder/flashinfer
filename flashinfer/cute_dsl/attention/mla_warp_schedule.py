@@ -183,8 +183,8 @@ class MLAWarpScheduleNVFP4:
     correction_warp_ids: Tuple[int, ...] = (4, 5, 6, 7)
     mma_warp_id: int = 8
     load_tma_q_warp_id: int = 9
-    dequant_k_warp_ids: Tuple[int, ...] = (10, 11, 12)
-    dequant_v_warp_ids: Tuple[int, ...] = (13, 14, 15)
+    dequant_k_warp_ids: Tuple[int, ...] = (10, 11, 12, 13)
+    dequant_v_warp_ids: Tuple[int, ...] = (14, 15)
     empty_warp_ids: Tuple[int, ...] = ()
 
     softmax_reg_num: int = 192
