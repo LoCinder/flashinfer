@@ -136,10 +136,11 @@ class MLANVFP4LoaderQRole:
 class _MLANVFP4DequantBase:
     """Shared scheduler helpers for the K and V expansion roles."""
 
-    # Match the NVFP4 scale granularity.  Loading/dequantizing 16 values at
-    # once avoids fetching the same scale twice and lets both the packed
-    # global load (64 bits) and expanded SMEM store (128 bits) vectorize.
-    vector_size = 16
+    # Fetch two adjacent NVFP4 scale blocks with one 128-bit global load.
+    # Each half is still dequantized and stored independently so the original
+    # 16-byte FP8 operand swizzle is preserved.
+    block_size = 16
+    load_size = 32
 
     def __init__(self, config: MLAConfig, warp_ids: tuple[int, ...]):
         self.config = config
@@ -169,19 +170,19 @@ class _MLANVFP4DequantBase:
 
     @cute.jit
     def _load_fp4_vector(self, row: cute.Tensor, vector_idx: cutlass.Int32):
-        fp4_ptr = row.iterator + vector_idx * self.vector_size
+        fp4_ptr = row.iterator + vector_idx * self.load_size
         byte_ptr = cute.make_ptr(
             cutlass.Uint8,
             fp4_ptr.toint(),
             row.memspace,
-            assumed_align=self.vector_size // 2,
+            assumed_align=self.load_size // 2,
         )
         src = cute.make_tensor(
             byte_ptr,
-            cute.make_layout(self.vector_size // 2),
+            cute.make_layout(self.load_size // 2),
         )
         regs = cute.make_rmem_tensor(
-            cute.make_layout(self.vector_size),
+            cute.make_layout(self.load_size),
             cutlass.Float4E2M1FN,
         )
         byte_regs = cute.make_tensor(
@@ -189,7 +190,7 @@ class _MLANVFP4DequantBase:
                 regs.iterator,
                 dtype=cutlass.Uint8,
             ),
-            cute.make_layout(self.vector_size // 2),
+            cute.make_layout(self.load_size // 2),
         )
         cute.autovec_copy(src, byte_regs)
         return regs
@@ -205,7 +206,7 @@ class _MLANVFP4DequantBase:
         offset = cute.crd2idx(coord, smem.layout)
         dst = cute.make_tensor(
             smem.iterator + offset,
-            cute.make_layout(self.vector_size),
+            cute.make_layout(self.block_size),
         )
         cute.autovec_copy(values, dst)
 
@@ -219,7 +220,7 @@ class _MLANVFP4DequantBase:
         values = packed.load().to(cutlass.Float16)
         combined_scale = scale.to(cutlass.Float16) * global_scale
         result = cute.make_rmem_tensor(
-            cute.make_layout(self.vector_size), cutlass.Float8E4M3FN
+            cute.make_layout(self.block_size), cutlass.Float8E4M3FN
         )
         result.store((values * combined_scale).to(cutlass.Float8E4M3FN))
         return result
@@ -233,8 +234,8 @@ class MLANVFP4DequantKRole(_MLANVFP4DequantBase):
         self.latent_dim = config.latent_dim
         self.rope_dim = config.rope_dim
         self.cta_tokens = config.mma_qk_tiler[1] // config.cluster_shape_mnk[0]
-        self.latent_vectors = self.latent_dim // self.vector_size
-        self.rope_vectors = self.rope_dim // self.vector_size
+        self.latent_vectors = self.latent_dim // self.load_size
+        self.rope_vectors = self.rope_dim // self.load_size
         self.latent_total_vectors = self.cta_tokens * self.latent_vectors
         self.rope_total_vectors = self.cta_tokens * self.rope_vectors
         self.latent_iterations = (
@@ -289,14 +290,23 @@ class MLANVFP4DequantKRole(_MLANVFP4DequantBase):
                     token_in_page = token_base + token
                     token_physical_page = physical_page
 
-                dim = vector_in_token * self.vector_size
+                dim = vector_in_token * self.load_size
                 packed = self._load_fp4_vector(
                     params.mCL[token_in_page, None, token_physical_page],
                     vector_in_token,
                 )
-                values = self._dequantize(
-                    packed,
-                    params.mCLSF[token_in_page, vector_in_token, token_physical_page],
+                packed_blocks = cute.logical_divide(
+                    packed, cute.make_layout(self.block_size)
+                )
+                scale_idx = vector_in_token * 2
+                values_0 = self._dequantize(
+                    packed_blocks[None, 0],
+                    params.mCLSF[token_in_page, scale_idx, token_physical_page],
+                    global_scale,
+                )
+                values_1 = self._dequantize(
+                    packed_blocks[None, 1],
+                    params.mCLSF[token_in_page, scale_idx + 1, token_physical_page],
                     global_scale,
                 )
                 q_stage = dim // self.mma_qk_tiler[2]
@@ -309,7 +319,17 @@ class MLANVFP4DequantKRole(_MLANVFP4DequantBase):
                         dim_in_stage // 32,
                         (q_stage, stage),
                     ),
-                    values,
+                    values_0,
+                )
+                self._store_fp8_vector(
+                    params.sKC,
+                    (
+                        (token, (dim_in_stage + self.block_size) % 32),
+                        0,
+                        (dim_in_stage + self.block_size) // 32,
+                        (q_stage, stage),
+                    ),
+                    values_1,
                 )
 
         for i in cutlass.range(self.rope_iterations, unroll=1):
@@ -330,14 +350,23 @@ class MLANVFP4DequantKRole(_MLANVFP4DequantBase):
                 else:
                     token_in_page = token_base + token
                     token_physical_page = physical_page
-                dim = rope_vector * self.vector_size
+                dim = rope_vector * self.load_size
                 packed = self._load_fp4_vector(
                     params.mKR[token_in_page, None, token_physical_page],
                     rope_vector,
                 )
-                values = self._dequantize(
-                    packed,
-                    params.mKRSF[token_in_page, rope_vector, token_physical_page],
+                packed_blocks = cute.logical_divide(
+                    packed, cute.make_layout(self.block_size)
+                )
+                scale_idx = rope_vector * 2
+                values_0 = self._dequantize(
+                    packed_blocks[None, 0],
+                    params.mKRSF[token_in_page, scale_idx, token_physical_page],
+                    global_scale,
+                )
+                values_1 = self._dequantize(
+                    packed_blocks[None, 1],
+                    params.mKRSF[token_in_page, scale_idx + 1, token_physical_page],
                     global_scale,
                 )
                 self._store_fp8_vector(
@@ -348,7 +377,17 @@ class MLANVFP4DequantKRole(_MLANVFP4DequantBase):
                         dim // 32,
                         stage,
                     ),
-                    values,
+                    values_0,
+                )
+                self._store_fp8_vector(
+                    params.sKC_rope,
+                    (
+                        (token, (dim + self.block_size) % 32),
+                        0,
+                        (dim + self.block_size) // 32,
+                        stage,
+                    ),
+                    values_1,
                 )
 
     @cute.jit
@@ -408,7 +447,7 @@ class MLANVFP4DequantVRole(_MLANVFP4DequantBase):
         self.dims_per_acc_stage = config.mma_pv_tiler[1] // config.cluster_shape_mnk[0]
         self.tile_tokens = config.mma_qk_tiler[1]
         self.tokens_per_p_stage = config.mma_pv_tiler[2]
-        self.vectors_per_token = self.cta_dims // self.vector_size
+        self.vectors_per_token = self.cta_dims // self.load_size
         self.total_vectors = self.tile_tokens * self.vectors_per_token
         self.iterations = (
             self.total_vectors + self.num_threads - 1
@@ -447,7 +486,7 @@ class MLANVFP4DequantVRole(_MLANVFP4DequantBase):
                 token = linear_vec // self.vectors_per_token
                 local_dim = (
                     linear_vec - token * self.vectors_per_token
-                ) * self.vector_size
+                ) * self.load_size
 
                 acc_stage = local_dim // self.dims_per_acc_stage
                 dim_in_stage = local_dim - acc_stage * self.dims_per_acc_stage
@@ -482,11 +521,20 @@ class MLANVFP4DequantVRole(_MLANVFP4DequantBase):
 
                 packed = self._load_fp4_vector(
                     params.mCL[token_in_page, None, physical_page],
-                    global_dim // self.vector_size,
+                    global_dim // self.load_size,
                 )
-                values = self._dequantize(
-                    packed,
-                    params.mCLSF[token_in_page, global_dim // 16, physical_page],
+                packed_blocks = cute.logical_divide(
+                    packed, cute.make_layout(self.block_size)
+                )
+                scale_idx = global_dim // self.block_size
+                values_0 = self._dequantize(
+                    packed_blocks[None, 0],
+                    params.mCLSF[token_in_page, scale_idx, physical_page],
+                    global_scale,
+                )
+                values_1 = self._dequantize(
+                    packed_blocks[None, 1],
+                    params.mCLSF[token_in_page, scale_idx + 1, physical_page],
                     global_scale,
                 )
 
@@ -500,7 +548,20 @@ class MLANVFP4DequantVRole(_MLANVFP4DequantBase):
                         token_in_stage // 32,
                         ((acc_stage, p_stage), stage),
                     ),
-                    values,
+                    values_0,
+                )
+                self._store_fp8_vector(
+                    params.sVC,
+                    (
+                        (
+                            dim_in_stage + self.block_size,
+                            token_in_stage % 32,
+                        ),
+                        0,
+                        token_in_stage // 32,
+                        ((acc_stage, p_stage), stage),
+                    ),
+                    values_1,
                 )
 
     @cute.jit
