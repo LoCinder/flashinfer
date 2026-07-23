@@ -262,6 +262,10 @@ class MLANVFP4DequantKRole(_MLANVFP4DequantBase):
             page_slot = seq_base // self.page_size
             token_base = seq_base - page_slot * self.page_size
             physical_page = page_table[page_slot]
+        elif cutlass.const_expr(self.page_size * 2 == self.cta_tokens):
+            page_slot = seq_base // self.page_size
+            physical_page_0 = page_table[page_slot]
+            physical_page_1 = page_table[page_slot + 1]
 
         # Keep latent and RoPE in separate power-of-two-shaped loops.  The
         # combined 36-vectors-per-token indexing otherwise lowers to a signed
@@ -271,7 +275,12 @@ class MLANVFP4DequantKRole(_MLANVFP4DequantBase):
             if linear_vec < self.latent_total_vectors:
                 token = linear_vec // self.latent_vectors
                 vector_in_token = linear_vec - token * self.latent_vectors
-                if cutlass.const_expr(self.page_size < self.cta_tokens):
+                if cutlass.const_expr(self.page_size * 2 == self.cta_tokens):
+                    token_in_page = token % self.page_size
+                    token_physical_page = physical_page_0
+                    if token >= self.page_size:
+                        token_physical_page = physical_page_1
+                elif cutlass.const_expr(self.page_size < self.cta_tokens):
                     seq_offset = seq_base + token
                     token_page_slot = seq_offset // self.page_size
                     token_in_page = seq_offset - token_page_slot * self.page_size
@@ -308,7 +317,12 @@ class MLANVFP4DequantKRole(_MLANVFP4DequantBase):
             if linear_vec < self.rope_total_vectors:
                 token = linear_vec // self.rope_vectors
                 rope_vector = linear_vec - token * self.rope_vectors
-                if cutlass.const_expr(self.page_size < self.cta_tokens):
+                if cutlass.const_expr(self.page_size * 2 == self.cta_tokens):
+                    token_in_page = token % self.page_size
+                    token_physical_page = physical_page_0
+                    if token >= self.page_size:
+                        token_physical_page = physical_page_1
+                elif cutlass.const_expr(self.page_size < self.cta_tokens):
                     seq_offset = seq_base + token
                     token_page_slot = seq_offset // self.page_size
                     token_in_page = seq_offset - token_page_slot * self.page_size
@@ -411,6 +425,22 @@ class MLANVFP4DequantVRole(_MLANVFP4DequantBase):
         local_tid: cutlass.Uint32,
         global_scale: cutlass.Float16,
     ):
+        seq_base = cutlass.Uint32(k_index * self.tile_tokens)
+        if cutlass.const_expr(self.page_size >= self.tile_tokens):
+            page_slot_base = seq_base // self.page_size
+            token_base = seq_base - page_slot_base * self.page_size
+            physical_page_0 = page_table[page_slot_base]
+        elif cutlass.const_expr(self.page_size * 2 == self.tile_tokens):
+            page_slot_base = seq_base // self.page_size
+            physical_page_0 = page_table[page_slot_base]
+            physical_page_1 = page_table[page_slot_base + 1]
+        elif cutlass.const_expr(self.page_size * 4 == self.tile_tokens):
+            page_slot_base = seq_base // self.page_size
+            physical_page_0 = page_table[page_slot_base]
+            physical_page_1 = page_table[page_slot_base + 1]
+            physical_page_2 = page_table[page_slot_base + 2]
+            physical_page_3 = page_table[page_slot_base + 3]
+
         for i in cutlass.range(self.iterations, unroll=1):
             linear_vec = local_tid + cutlass.Uint32(i * self.num_threads)
             if linear_vec < self.total_vectors:
@@ -427,10 +457,28 @@ class MLANVFP4DequantVRole(_MLANVFP4DequantBase):
                     + dim_in_stage
                 )
 
-                seq_offset = cutlass.Uint32(k_index * self.tile_tokens) + token
-                page_slot = seq_offset // self.page_size
-                token_in_page = seq_offset - page_slot * self.page_size
-                physical_page = page_table[page_slot]
+                if cutlass.const_expr(self.page_size >= self.tile_tokens):
+                    token_in_page = token_base + token
+                    physical_page = physical_page_0
+                elif cutlass.const_expr(self.page_size * 2 == self.tile_tokens):
+                    token_in_page = token % self.page_size
+                    physical_page = physical_page_0
+                    if token >= self.page_size:
+                        physical_page = physical_page_1
+                elif cutlass.const_expr(self.page_size * 4 == self.tile_tokens):
+                    token_in_page = token % self.page_size
+                    physical_page = physical_page_0
+                    if token >= self.page_size:
+                        physical_page = physical_page_1
+                    if token >= self.page_size * 2:
+                        physical_page = physical_page_2
+                    if token >= self.page_size * 3:
+                        physical_page = physical_page_3
+                else:
+                    seq_offset = seq_base + token
+                    page_slot = seq_offset // self.page_size
+                    token_in_page = seq_offset - page_slot * self.page_size
+                    physical_page = page_table[page_slot]
 
                 packed = self._load_fp4_vector(
                     params.mCL[token_in_page, None, physical_page],
