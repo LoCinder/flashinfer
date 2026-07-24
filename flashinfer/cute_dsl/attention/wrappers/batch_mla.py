@@ -37,10 +37,37 @@ from ..mla_config import MLAConfig
 
 _TORCH_FP4_DTYPE = getattr(torch, "float4_e2m1fn_x2", None)
 
+_DEFAULT_MMA_QK_TILE_N = 128
+_NVFP4_SHORT_MMA_QK_TILE_N = 64
+_NVFP4_SHORT_MAX_SEQ_LEN = 2048
+
 
 # ---------------------------------------------------------------------------
 # Cached helpers (deterministic for the same args ⇒ safe to @functools.cache)
 # ---------------------------------------------------------------------------
+
+
+def _select_mma_qk_tile_n(
+    use_nvfp4: bool,
+    B: int,
+    q_len: int,
+    page_size: int,
+    max_seq_len: int,
+) -> int:
+    """Select the lower-overhead QK tile for measured small-batch regimes."""
+    short_seq_limit = (
+        _NVFP4_SHORT_MAX_SEQ_LEN if B <= 2 else _NVFP4_SHORT_MAX_SEQ_LEN // 2
+    )
+    if (
+        use_nvfp4
+        and B <= 4
+        and q_len == 1
+        and 1 < page_size <= _NVFP4_SHORT_MMA_QK_TILE_N
+        and _NVFP4_SHORT_MMA_QK_TILE_N % page_size == 0
+        and max_seq_len <= short_seq_limit
+    ):
+        return _NVFP4_SHORT_MMA_QK_TILE_N
+    return _DEFAULT_MMA_QK_TILE_N
 
 
 @functools.cache
@@ -50,11 +77,20 @@ def _get_split_kv_and_workspace_size(
     H: int,
     kv_lora_rank: int,
     max_active_blocks: int,
+    max_seq_len: int,
+    mma_qk_tile_n: int,
 ) -> Tuple[int, int]:
     """Cache split_kv and workspace_size since they are deterministic for the same params."""
-    split_kv = BlackwellMultiLatentAttentionForward.get_split_kv_simplified(
-        B, q_len, max_active_blocks
-    )
+    if mma_qk_tile_n == _NVFP4_SHORT_MMA_QK_TILE_N:
+        max_splits = (
+            max_seq_len + _NVFP4_SHORT_MMA_QK_TILE_N - 1
+        ) // _NVFP4_SHORT_MMA_QK_TILE_N
+        blocks_per_batch = max(1, max_active_blocks // B // (q_len * 2))
+        split_kv = min(max_splits, blocks_per_batch, 32)
+    else:
+        split_kv = BlackwellMultiLatentAttentionForward.get_split_kv_simplified(
+            B, q_len, max_active_blocks
+        )
     workspace_size = BlackwellMultiLatentAttentionForward.get_workspace_size(
         H, q_len, kv_lora_rank, B, split_kv, cutlass.Float32
     )
@@ -73,9 +109,10 @@ def _check_can_implement(
     is_persistent: bool,
     is_var_seq: bool,
     is_var_split_kv: bool,
+    mma_qk_tile_n: int = _DEFAULT_MMA_QK_TILE_N,
 ) -> None:
     """Check if the kernel supports the given configuration (cached)."""
-    mma_qk_tiler_mn = (128, 128)
+    mma_qk_tiler_mn = (128, mma_qk_tile_n)
     mma_pv_tiler_mn = (128, 256)
 
     is_fp8 = torch_dtype == torch.float8_e4m3fn
@@ -251,6 +288,7 @@ def _make_mla_config(
     enable_pdl: bool,
     is_fp8: bool,
     use_nvfp4: bool,
+    mma_qk_tile_n: int,
 ) -> MLAConfig:
     """Create an MLAConfig with standard tiler settings."""
     cluster_shape_mnk = (2, 1, 1)
@@ -259,7 +297,7 @@ def _make_mla_config(
         rope_dim=qk_rope_head_dim,
         acc_dtype=cutlass.Float32,
         lse_dtype=cutlass.Float32,
-        mma_qk_tiler_mn=(128, 128),
+        mma_qk_tiler_mn=(128, mma_qk_tile_n),
         mma_pv_tiler_mn=(128, 256),
         max_active_clusters=get_max_active_clusters(
             cluster_shape_mnk[0] * cluster_shape_mnk[1]
@@ -294,6 +332,7 @@ def _compile_mla_kernel(
     variant: Optional[AttentionVariant] = None,
     params_shape: Optional[tuple] = None,
     use_nvfp4: bool = False,
+    mma_qk_tile_n: int = _DEFAULT_MMA_QK_TILE_N,
 ) -> Callable:
     """Compile and cache an MLA decode kernel (standard or variant).
 
@@ -332,6 +371,7 @@ def _compile_mla_kernel(
         enable_pdl,
         is_fp8,
         use_nvfp4,
+        mma_qk_tile_n,
     )
 
     kernel_obj = (
@@ -586,6 +626,7 @@ class BatchMLADecodeCuteDSLWrapper:
             variant=self._cache_variant,
             params_shape=self._params_shape,
             use_nvfp4=self._use_nvfp4,
+            mma_qk_tile_n=_DEFAULT_MMA_QK_TILE_N,
         )
 
     def _validate_run_inputs(
@@ -791,10 +832,26 @@ class BatchMLADecodeCuteDSLWrapper:
 
         page_table_k = block_tables
 
+        if max_seq_len <= 0:
+            raise ValueError(f"max_seq_len must be > 0, got {max_seq_len}")
+        mma_qk_tile_n = _select_mma_qk_tile_n(
+            self._use_nvfp4,
+            B,
+            q_len,
+            self._page_size,
+            max_seq_len,
+        )
+
         # Compute split_kv and workspace size
         max_active_blocks = get_num_sm(q.device)
         split_kv, workspace_size = _get_split_kv_and_workspace_size(
-            B, q_len, H, self._kv_lora_rank, max_active_blocks
+            B,
+            q_len,
+            H,
+            self._kv_lora_rank,
+            max_active_blocks,
+            max_seq_len,
+            mma_qk_tile_n,
         )
 
         # Prepare workspace
@@ -809,9 +866,10 @@ class BatchMLADecodeCuteDSLWrapper:
                 )
             workspace_bytes = self._workspace_buffer[:workspace_size]
 
-        # Re-compile if workspace-zero-ness changed from what was planned
+        # Re-compile when the runtime selects the short-sequence specialization
+        # or workspace-zero-ness changed from what was planned.
         compiled_kernel = self._compiled_kernel
-        if is_workspace_size_zero:
+        if mma_qk_tile_n != _DEFAULT_MMA_QK_TILE_N or is_workspace_size_zero:
             compiled_kernel = _compile_mla_kernel(
                 torch_dtype=self._q_dtype,
                 torch_out_dtype=self._o_dtype,
@@ -822,11 +880,12 @@ class BatchMLADecodeCuteDSLWrapper:
                 is_var_seq=self._is_var_seq,
                 is_var_split_kv=self._is_var_split_kv,
                 skip_correction_threshold=self._skip_correction_threshold,
-                is_workspace_size_zero=True,
+                is_workspace_size_zero=is_workspace_size_zero,
                 enable_pdl=self._enable_pdl,
                 variant=self._cache_variant,
                 params_shape=self._params_shape,
                 use_nvfp4=self._use_nvfp4,
+                mma_qk_tile_n=mma_qk_tile_n,
             )
 
         # Output buffer
@@ -1096,9 +1155,22 @@ def cute_dsl_mla_decode(
     if max_seq_len <= 0:
         raise ValueError(f"max_seq_len must be > 0, got {max_seq_len}")
     # Cached split_kv and workspace_size computation
+    mma_qk_tile_n = _select_mma_qk_tile_n(
+        use_nvfp4,
+        B,
+        q_len,
+        page_size,
+        max_seq_len,
+    )
     max_active_blocks = get_num_sm(query.device)
     split_kv, workspace_size = _get_split_kv_and_workspace_size(
-        B, q_len, H, kv_lora_rank, max_active_blocks
+        B,
+        q_len,
+        H,
+        kv_lora_rank,
+        max_active_blocks,
+        max_seq_len,
+        mma_qk_tile_n,
     )
 
     # Prepare workspace
@@ -1194,6 +1266,7 @@ def cute_dsl_mla_decode(
         is_persistent=is_persistent,
         is_var_seq=is_var_seq,
         is_var_split_kv=is_var_split_kv,
+        mma_qk_tile_n=mma_qk_tile_n,
     )
 
     enable_pdl = device_support_pdl(query.device) if enable_pdl is None else enable_pdl
@@ -1215,6 +1288,7 @@ def cute_dsl_mla_decode(
         variant=variant,
         params_shape=params_shape,
         use_nvfp4=use_nvfp4,
+        mma_qk_tile_n=mma_qk_tile_n,
     )
 
     # Call the kernel

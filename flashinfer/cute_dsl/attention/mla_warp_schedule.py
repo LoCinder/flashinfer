@@ -175,7 +175,7 @@ class MLAWarpScheduleNVFP4:
     """Warp assignment for FP8-query MLA with an NVFP4 KV cache.
 
     Direct global-to-register loads avoid a second packed staging buffer in
-    shared memory.  Three warps expand the K tile and three expand the V tile
+    shared memory.  Four warps expand the K tile and two expand the V tile
     concurrently, then publish the original FP8 SMEM operands to the MMA warp.
     """
 

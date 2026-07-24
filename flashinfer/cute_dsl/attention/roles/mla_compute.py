@@ -272,7 +272,8 @@ class MLAComputeRole:
         elif cutlass.const_expr(arch >= Arch.sm_103 and arch <= Arch.sm_103f):
             tmem_load_red_atom = cute.make_copy_atom(
                 tcgen05.copy.LdRed32x32bOp(
-                    tcgen05.copy.Repetition(64), redOp=tcgen05.TmemLoadRedOp.MAX
+                    tcgen05.copy.Repetition(self.mma_qk_tiler[1] // 2),
+                    redOp=tcgen05.TmemLoadRedOp.MAX,
                 ),
                 self.acc_dtype,
             )

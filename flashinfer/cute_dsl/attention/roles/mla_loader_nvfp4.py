@@ -140,7 +140,7 @@ class _MLANVFP4DequantBase:
     # Each block is still dequantized and stored independently so the
     # original 16-byte FP8 operand swizzle is preserved.
     block_size = 16
-    load_size = 128
+    load_size = 64
     blocks_per_load = load_size // block_size
     rope_load_size = 64
     rope_blocks_per_load = rope_load_size // block_size
@@ -261,6 +261,10 @@ class MLANVFP4DequantKRole(_MLANVFP4DequantBase):
 
     def __init__(self, config: MLAConfig, warp_ids: tuple[int, ...]):
         super().__init__(config, warp_ids)
+        # The 64-token specialization benefits from fewer, wider K loads;
+        # the 128-token path spills less with the base 64-element vector.
+        self.load_size = 128 if config.mma_qk_tiler[1] == 64 else 64
+        self.blocks_per_load = self.load_size // self.block_size
         self.latent_dim = config.latent_dim
         self.rope_dim = config.rope_dim
         self.cta_tokens = config.mma_qk_tiler[1] // config.cluster_shape_mnk[0]
