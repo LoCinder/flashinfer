@@ -175,16 +175,17 @@ class MLAWarpScheduleNVFP4:
     """Warp assignment for FP8-query MLA with an NVFP4 KV cache.
 
     Direct global-to-register loads avoid a second packed staging buffer in
-    shared memory.  Four warps expand the K tile and two expand the V tile
-    concurrently, then publish the original FP8 SMEM operands to the MMA warp.
+    shared memory. Four warps expand K, while the Q TMA warp joins two
+    dedicated V warps after issuing Q so that all sixteen physical warps stay
+    useful during the long per-tile expansion.
     """
 
     compute_warp_ids: Tuple[int, ...] = (0, 1, 2, 3)
     correction_warp_ids: Tuple[int, ...] = (4, 5, 6, 7)
     mma_warp_id: int = 8
-    load_tma_q_warp_id: int = 9
-    dequant_k_warp_ids: Tuple[int, ...] = (10, 11, 12, 13)
-    dequant_v_warp_ids: Tuple[int, ...] = (14, 15)
+    dequant_k_warp_ids: Tuple[int, ...] = (9, 10, 11, 12)
+    load_tma_q_warp_id: int = 13
+    dequant_v_warp_ids: Tuple[int, ...] = (13, 14, 15)
     empty_warp_ids: Tuple[int, ...] = ()
 
     softmax_reg_num: int = 192
@@ -203,7 +204,6 @@ class MLAWarpScheduleNVFP4:
             *self.compute_warp_ids,
             *self.correction_warp_ids,
             self.mma_warp_id,
-            self.load_tma_q_warp_id,
             *self.dequant_k_warp_ids,
             *self.dequant_v_warp_ids,
             *self.empty_warp_ids,

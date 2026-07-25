@@ -263,7 +263,9 @@ class BlackwellMultiLatentAttentionForwardFP8:
                 self.config, nvfp4_schedule.dequant_k_warp_ids
             )
             self.loader_v_role = MLANVFP4DequantVRole(
-                self.config, nvfp4_schedule.dequant_v_warp_ids
+                self.config,
+                nvfp4_schedule.dequant_v_warp_ids,
+                self.loader_q_role,
             )
         else:
             self.loader_k_role = MLAFP8LoaderKRole(self.config)
@@ -547,26 +549,6 @@ class BlackwellMultiLatentAttentionForwardFP8:
         # /////////////////////////////////////////////////////////////////////
         if cutlass.const_expr(self.config.is_nvfp4):
             nvfp4_schedule = cast(MLAWarpScheduleNVFP4, self.schedule)
-            if warp_idx == nvfp4_schedule.load_tma_q_warp_id:
-                _setmaxregister_decrease(self.schedule.other_reg_num)
-                q_params = SimpleNamespace(
-                    tiled_mma_qk=tiled_mma_qk,
-                    tma_atom_q_latent=tma_atom_q_latent,
-                    tma_atom_q_rope=tma_atom_q_rope,
-                    mQL=mQL,
-                    mQR=mQR,
-                    sQ=sQ,
-                    sQ_rope=sQ_rope,
-                )
-                self.loader_q_role.run(
-                    q_params,
-                    split_kv,
-                    cache_seqs,
-                    block_split_kvs,
-                    load_q_prod,
-                    tile_sched_params,
-                )
-
             if (
                 warp_idx >= nvfp4_schedule.dequant_k_warp_ids[0]
                 and warp_idx <= nvfp4_schedule.dequant_k_warp_ids[-1]
@@ -591,8 +573,37 @@ class BlackwellMultiLatentAttentionForwardFP8:
                     tile_sched_params,
                 )
 
+            if warp_idx == nvfp4_schedule.load_tma_q_warp_id:
+                _setmaxregister_decrease(self.schedule.other_reg_num)
+                q_params = SimpleNamespace(
+                    tiled_mma_qk=tiled_mma_qk,
+                    tma_atom_q_latent=tma_atom_q_latent,
+                    tma_atom_q_rope=tma_atom_q_rope,
+                    mQL=mQL,
+                    mQR=mQR,
+                    sQ=sQ,
+                    sQ_rope=sQ_rope,
+                )
+                v_params = SimpleNamespace(
+                    mCL=mCL,
+                    mCLSF=mCLSF,
+                    sVC=sVC,
+                )
+                self.loader_v_role.run_with_q(
+                    v_params,
+                    q_params,
+                    mPT,
+                    mKVScale,
+                    split_kv,
+                    cache_seqs,
+                    block_split_kvs,
+                    load_q_prod,
+                    load_v_prod,
+                    tile_sched_params,
+                )
+
             if (
-                warp_idx >= nvfp4_schedule.dequant_v_warp_ids[0]
+                warp_idx >= nvfp4_schedule.dequant_v_warp_ids[1]
                 and warp_idx <= nvfp4_schedule.dequant_v_warp_ids[-1]
             ):
                 _setmaxregister_decrease(self.schedule.other_reg_num)

@@ -89,6 +89,39 @@ class MLANVFP4LoaderQRole:
         )
 
     @cute.jit
+    def load_one_work_tile(
+        self,
+        q_params: SimpleNamespace,
+        blk_coord: cute.Coord,
+        load_q_producer: PipelineProducer,
+    ):
+        q_handle = load_q_producer.acquire_and_advance()
+        self.copy_one_work_tile(q_params, blk_coord, q_handle)
+
+    @cute.jit
+    def copy_one_work_tile(
+        self,
+        q_params: SimpleNamespace,
+        blk_coord: cute.Coord,
+        q_handle,
+    ):
+        tQsQ, tQsQ_rope, tQLgQL, tQRgQR = self._setup_partitions(q_params, blk_coord)
+        for i in cutlass.range_constexpr(self.iterations_qk_latent):
+            cute.copy(
+                q_params.tma_atom_q_latent,
+                tQLgQL[None, 0, i],
+                tQsQ[None, (i, 0)],
+                tma_bar_ptr=q_handle.barrier,
+            )
+        for i in cutlass.range_constexpr(self.iterations_qk_rope):
+            cute.copy(
+                q_params.tma_atom_q_rope,
+                tQRgQR[None, 0, i],
+                tQsQ_rope[None, i],
+                tma_bar_ptr=q_handle.barrier,
+            )
+
+    @cute.jit
     def run(
         self,
         q_params: SimpleNamespace,
@@ -108,24 +141,7 @@ class MLANVFP4LoaderQRole:
                 split_kv, cache_seqs, block_split_kvs, blk_coord
             )
             if k_tile_count > 0:
-                tQsQ, tQsQ_rope, tQLgQL, tQRgQR = self._setup_partitions(
-                    q_params, blk_coord
-                )
-                q_handle = load_q_producer.acquire_and_advance()
-                for i in cutlass.range_constexpr(self.iterations_qk_latent):
-                    cute.copy(
-                        q_params.tma_atom_q_latent,
-                        tQLgQL[None, 0, i],
-                        tQsQ[None, (i, 0)],
-                        tma_bar_ptr=q_handle.barrier,
-                    )
-                for i in cutlass.range_constexpr(self.iterations_qk_rope):
-                    cute.copy(
-                        q_params.tma_atom_q_rope,
-                        tQRgQR[None, 0, i],
-                        tQsQ_rope[None, i],
-                        tma_bar_ptr=q_handle.barrier,
-                    )
+                self.load_one_work_tile(q_params, blk_coord, load_q_producer)
 
             tile_sched.advance_to_next_work()
             work_tile = tile_sched.get_current_work()
@@ -142,7 +158,9 @@ class _MLANVFP4DequantBase:
     block_size = 16
     load_size = 64
     blocks_per_load = load_size // block_size
-    rope_load_size = 64
+    # Split the 64-value RoPE row across two lanes.  The K group otherwise
+    # leaves half of its 128 threads idle during the final RoPE expansion.
+    rope_load_size = 32
     rope_blocks_per_load = rope_load_size // block_size
 
     def __init__(self, config: MLAConfig, warp_ids: tuple[int, ...]):
@@ -603,8 +621,14 @@ class MLANVFP4DequantKRole(_MLANVFP4DequantBase):
 class MLANVFP4DequantVRole(_MLANVFP4DequantBase):
     """Expand the CTA-local 128x256 V tile into FP8 SMEM."""
 
-    def __init__(self, config: MLAConfig, warp_ids: tuple[int, ...]):
+    def __init__(
+        self,
+        config: MLAConfig,
+        warp_ids: tuple[int, ...],
+        q_loader: MLANVFP4LoaderQRole,
+    ):
         super().__init__(config, warp_ids)
+        self.q_loader = q_loader
         self.latent_dim = config.latent_dim
         self.cta_dims = config.latent_dim // config.cluster_shape_mnk[0]
         self.dims_per_acc_stage = config.mma_pv_tiler[1] // config.cluster_shape_mnk[0]
@@ -624,6 +648,16 @@ class MLANVFP4DequantVRole(_MLANVFP4DequantBase):
         else:
             self.paired_iterations = 0
             self.tail_start = 0
+
+    @cute.jit
+    def _logical_local_tid(self, tidx: cutlass.Uint32):
+        """Keep the shared Q/V warp out of the partial V tail iteration."""
+        local_tid = cutlass.Uint32(tidx - self.first_thread)
+        if local_tid < 32:
+            local_tid += cutlass.Uint32(self.num_threads - 32)
+        else:
+            local_tid -= 32
+        return local_tid
 
     @cute.jit
     def _expand_pairs(
@@ -839,6 +873,62 @@ class MLANVFP4DequantVRole(_MLANVFP4DequantBase):
                     )
 
     @cute.jit
+    def run_with_q(
+        self,
+        params: SimpleNamespace,
+        q_params: SimpleNamespace,
+        mPT: cute.Tensor,
+        mKVScale: cute.Tensor,
+        split_kv: cutlass.Int32,
+        cache_seqs: cute.Tensor,
+        block_split_kvs: cute.Tensor,
+        load_q_producer: PipelineProducer,
+        load_v_producer: PipelineProducer,
+        tile_sched_params: MLAStaticTileSchedulerParams,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        local_tid = self._logical_local_tid(tidx)
+        global_scale = cutlass.Float16(mKVScale[0])
+        tile_sched = create_mla_static_tile_scheduler(
+            tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
+        )
+        work_tile = tile_sched.initial_work_tile_info()
+        while work_tile.is_valid_tile:
+            blk_coord = work_tile.tile_idx
+            page_table = mPT[None, blk_coord[2]]
+            k_index, k_tile_count = self._get_k_tile_count(
+                split_kv, cache_seqs, block_split_kvs, blk_coord
+            )
+            if k_tile_count > 0:
+                q_handle = load_q_producer.acquire_and_advance()
+                self.q_loader.copy_one_work_tile(
+                    q_params,
+                    blk_coord,
+                    q_handle,
+                )
+            while k_tile_count > 0:
+                handle = load_v_producer.acquire_and_advance()
+                self._expand_one_tile(
+                    params,
+                    page_table,
+                    k_index,
+                    blk_coord[0],
+                    handle.index,
+                    local_tid,
+                    global_scale,
+                )
+                cute.arch.fence_view_async_shared()
+                handle.commit()
+                k_index += 1
+                k_tile_count -= 1
+
+            tile_sched.advance_to_next_work()
+            work_tile = tile_sched.get_current_work()
+
+        load_q_producer.tail()
+        load_v_producer.tail()
+
+    @cute.jit
     def run(
         self,
         params: SimpleNamespace,
@@ -851,7 +941,7 @@ class MLANVFP4DequantVRole(_MLANVFP4DequantBase):
         tile_sched_params: MLAStaticTileSchedulerParams,
     ):
         tidx, _, _ = cute.arch.thread_idx()
-        local_tid = cutlass.Uint32(tidx - self.first_thread)
+        local_tid = self._logical_local_tid(tidx)
         global_scale = cutlass.Float16(mKVScale[0])
         tile_sched = create_mla_static_tile_scheduler(
             tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
