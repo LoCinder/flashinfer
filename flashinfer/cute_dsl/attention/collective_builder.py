@@ -31,6 +31,27 @@ from .mla_warp_schedule import (
 )
 
 
+def _make_interleaved_smem_layout_b(
+    tiled_mma: cute.TiledMma,
+    mma_tiler_mnk: cute.Tile,
+    dtype,
+    num_stages: int,
+    *,
+    is_k_major: bool,
+):
+    """Build a legal UMMA B layout with 16-byte interleaving and no XOR swizzle."""
+    smem_shape = tiled_mma.partition_shape_B(cute.dice(mma_tiler_mnk, (None, 1, 1)))
+    atom_kind = (
+        tcgen05.SmemLayoutAtomKind.K_INTER
+        if is_k_major
+        else tcgen05.SmemLayoutAtomKind.MN_INTER
+    )
+    smem_layout_atom = tcgen05.make_smem_layout_atom(atom_kind, dtype)
+    smem_shape = cute.append(smem_shape, num_stages)
+    order = (1, 2, 3) if is_k_major else (2, 1, 3)
+    return tcgen05.tile_to_mma_shape(smem_layout_atom, smem_shape, order=order)
+
+
 def build_fmha_launch_params(
     mainloop: MainloopSpec,
     q: cute.Tensor,
@@ -659,6 +680,14 @@ def build_mla_fp8_launch_params(
         k_dtype,
         (config.iterations_qk_latent * config.load_k_stage),
     )
+    if cutlass.const_expr(config.is_nvfp4):
+        kc_latent_smem_layout_staged = _make_interleaved_smem_layout_b(
+            qk_tiled_mma,
+            config.mma_qk_tiler,
+            k_dtype,
+            config.iterations_qk_latent * config.load_k_stage,
+            is_k_major=True,
+        )
     kc_page_tile_size = min(
         config.page_size,
         qk_tiled_mma.op.shape_mnk[0] // qk_tiled_mma.thr_id.shape,
@@ -690,6 +719,14 @@ def build_mla_fp8_launch_params(
         k_dtype,
         config.load_k_stage,
     )
+    if cutlass.const_expr(config.is_nvfp4):
+        kc_rope_smem_layout_staged = _make_interleaved_smem_layout_b(
+            qk_tiled_mma,
+            config.mma_qk_rope_tiler,
+            k_dtype,
+            config.load_k_stage,
+            is_k_major=True,
+        )
     kc_rope_smem_layout_for_tma = sm100_utils.make_smem_layout(
         OperandMajorMode.K,
         (
@@ -723,6 +760,14 @@ def build_mla_fp8_launch_params(
         v_dtype,
         (config.iterations_pv_k * config.iterations_pv_n * config.load_v_stage),
     )
+    if cutlass.const_expr(config.is_nvfp4):
+        vc_smem_layout_staged = _make_interleaved_smem_layout_b(
+            pv_tiled_mma,
+            config.mma_pv_tiler,
+            v_dtype,
+            config.iterations_pv_k * config.iterations_pv_n * config.load_v_stage,
+            is_k_major=False,
+        )
     vc_smem_layout_staged = cute.logical_divide(
         cute.logical_divide(
             vc_smem_layout_staged,

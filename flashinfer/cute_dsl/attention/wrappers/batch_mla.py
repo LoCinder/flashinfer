@@ -311,8 +311,8 @@ def _make_mla_config(
         is_fp8=is_fp8,
         is_nvfp4=use_nvfp4,
         mma_o_stage=2 if is_fp8 else 1,
-        load_k_stage=1 if use_nvfp4 else 3,
-        load_v_stage=1 if use_nvfp4 else 2,
+        load_k_stage=2 if use_nvfp4 else 3,
+        load_v_stage=2,
     )
 
 
