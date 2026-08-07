@@ -1,14 +1,11 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Benchmark the raw-E2M1 mixed-MMA ceiling against dense FP8 MLA decode.
+"""Benchmark per-token-scale raw-E2M1 KV against dense FP8 MLA decode.
 
-The ``fp8`` mode materializes the block-scaled NVFP4 input as E4M3.  The
-experimental ``nvfp4-kv`` mode instead treats the payload as unscaled E2M1,
-ignores all scale tensors, and feeds latent K/V directly to F8F6F4 MMA.  Its
-64-d RoPE K load is also omitted because the 2-SM K-major F4 path requires
-K to be a multiple of 128.  Consequently its output has no numerical meaning;
-the benchmark is only valid with ``--skip-correctness``.
+Latent K/V is packed E2M1. K-RoPE is normalized by the same per-token scale
+and stored as E4M3, preserving the original 64-d RoPE MMA. The kernel restores
+the scale on QK scores and absorbs it into P before raw-E2M1 PV.
 """
 
 import argparse
@@ -16,7 +13,6 @@ import argparse
 import numpy as np
 import torch
 
-import flashinfer
 from flashinfer.cute_dsl.attention import BatchMLADecodeCuteDSLWrapper
 from flashinfer.testing import bench_gpu_time
 
@@ -25,6 +21,25 @@ NUM_HEADS = 128
 LATENT_DIM = 512
 ROPE_DIM = 64
 LOGICAL_DIM = LATENT_DIM + ROPE_DIM
+
+
+@torch.no_grad()
+def _pack_e2m1(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    thresholds = torch.tensor(
+        [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0],
+        dtype=torch.float32,
+        device=values.device,
+    )
+    magnitude_codes = torch.bucketize(values.abs().float(), thresholds)
+    nibbles = magnitude_codes | ((values < 0).to(torch.int64) << 3)
+    packed = (nibbles[..., 0::2] | (nibbles[..., 1::2] << 4)).to(torch.uint8)
+    magnitude_lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0],
+        dtype=torch.float32,
+        device=values.device,
+    )
+    dequantized = magnitude_lut[magnitude_codes] * torch.where(values < 0, -1.0, 1.0)
+    return packed, dequantized
 
 
 @torch.no_grad()
@@ -51,22 +66,30 @@ def make_inputs(batch_size: int, seq_len: int, page_size: int):
         )
         * 0.1
     )
-    kv_scale = torch.tensor([0.0037], dtype=torch.float32, device="cuda")
-    kv_packed, kv_sf = flashinfer.nvfp4_kv_quantize(kv_source, kv_scale)
-    kv_fp8 = flashinfer.nvfp4_kv_dequantize(
-        kv_packed,
-        kv_sf,
-        kv_scale,
-        output_dtype=torch.float16,
-    ).to(torch.float8_e4m3fn)
-    kv_packed = kv_packed.view(total_pages, page_size, LOGICAL_DIM // 2)
-    kv_sf = kv_sf.view(total_pages, page_size, LOGICAL_DIM // 16)
-    kv_fp8 = kv_fp8.view(total_pages, page_size, LOGICAL_DIM)
+    kv_pages = kv_source.view(total_pages, page_size, LOGICAL_DIM).float()
+    kv_scale = torch.ones(1, dtype=torch.float32, device="cuda")
+    token_sf = (
+        (kv_pages.abs().amax(dim=-1) / 6.0).clamp(max=448.0).to(torch.float8_e4m3fn)
+    )
+    token_scale_f32 = token_sf.float() * kv_scale
+    safe_scale = torch.where(token_scale_f32 == 0, 1.0, token_scale_f32)
+    normalized = kv_pages / safe_scale[..., None]
+    latent_packed, latent_raw = _pack_e2m1(normalized[..., :LATENT_DIM])
+    rope_raw = normalized[..., LATENT_DIM:].to(torch.float8_e4m3fn)
+    kv_mixed = torch.cat([latent_packed, rope_raw.view(torch.uint8)], dim=-1)
+    kv_dequant = torch.cat(
+        [
+            latent_raw * token_scale_f32[..., None],
+            rope_raw.float() * token_scale_f32[..., None],
+        ],
+        dim=-1,
+    )
+    kv_fp8 = kv_dequant.to(torch.float8_e4m3fn)
     block_tables = torch.arange(total_pages, dtype=torch.int32, device="cuda").view(
         batch_size, pages_per_batch
     )
     seq_lens = torch.full((batch_size,), seq_len, dtype=torch.int32, device="cuda")
-    return query, kv_packed, kv_sf, kv_scale, kv_fp8, block_tables, seq_lens
+    return query, kv_mixed, token_sf, kv_scale, kv_fp8, block_tables, seq_lens
 
 
 def make_runner(
@@ -158,10 +181,11 @@ def benchmark_case(
         kv_scale,
     )
     if check_correctness:
-        raise ValueError(
-            "raw-E2M1 ceiling output is intentionally invalid; "
-            "pass --skip-correctness"
+        max_abs = (nvfp4_out.float() - fp8_out.float()).abs().max().item()
+        torch.testing.assert_close(
+            nvfp4_out.float(), fp8_out.float(), atol=6e-2, rtol=0
         )
+        print(f"  correctness max_abs_vs_fp8={max_abs:.6f}")
 
     def measure(run, args):
         samples = bench_gpu_time(
@@ -246,7 +270,7 @@ def main():
     parser.add_argument(
         "--skip-correctness",
         action="store_true",
-        help="Performance-ceiling mode for raw E2M1 mixed MMA.",
+        help="Skip the candidate-vs-materialized-FP8 smoke check.",
     )
     args = parser.parse_args()
     if args.profile_mode is not None:

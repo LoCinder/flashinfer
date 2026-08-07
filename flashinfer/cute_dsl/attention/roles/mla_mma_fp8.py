@@ -104,15 +104,11 @@ class MLAMmaFP8Role:
 
     @cute.jit
     def _make_local_qk_rope_mma(self) -> cute.TiledMma:
-        """QK-RoPE MMA used by the raw-E2M1 ceiling prototype.
+        """QK-RoPE MMA.
 
-        Blackwell's 2-SM unpacked-F4 B operand requires a K-major tile whose
-        K extent is a multiple of 128, while MLA's RoPE extent is 64.  For the
-        first executable ceiling probe we therefore preserve the FP8 RoPE MMA
-        issue slot but do not populate its K operand.  This intentionally
-        produces undefined values; it isolates the native mixed-MMA ceiling
-        for the 512-d latent QK path and all of PV without adding a conversion
-        warp.
+        The per-token-scale raw-E2M1 path keeps normalized RoPE in E4M3. This
+        separate FP8 MMA is therefore both legal at K=64 and avoids padding or
+        software expansion of RoPE.
         """
         cta_group = (
             tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
@@ -285,9 +281,14 @@ class MLAMmaFP8Role:
     ):
         """MMA warp orchestration for FP8 MLA decode."""
         tSrQ = tiled_mma_qk.make_fragment_A(sQ)
-        tSrQ_rope = tiled_mma_qk.make_fragment_A(sQ_rope)
         tSrKC = tiled_mma_qk.make_fragment_B(sKC)
-        tSrKC_rope = tiled_mma_qk.make_fragment_B(sKC_rope)
+        if cutlass.const_expr(self.k_dtype == cutlass.Float4E2M1FN):
+            rope_mma = self._make_local_qk_rope_mma()
+            tSrQ_rope = rope_mma.make_fragment_A(sQ_rope)
+            tSrKC_rope = rope_mma.make_fragment_B(sKC_rope)
+        else:
+            tSrQ_rope = tiled_mma_qk.make_fragment_A(sQ_rope)
+            tSrKC_rope = tiled_mma_qk.make_fragment_B(sKC_rope)
         tOrP = tiled_mma_pv.make_fragment_A(sP)
         tOrVC = tiled_mma_pv.make_fragment_B(sVC)
 

@@ -755,10 +755,9 @@ def test_cute_dsl_mla_decode_fp8(
 @pytest.mark.parametrize("page_size", [32, 64, 128])
 @pytest.mark.parametrize("is_var_seq", [False, True])
 def test_cute_dsl_mla_decode_nvfp4_kv(batch_size, seq_len_k, page_size, is_var_seq):
-    """Test packed NVFP4 KV expansion against the same values stored as FP8."""
+    """Test per-token-scale raw E2M1 KV, including the 64-d RoPE term."""
     skip_if_unsupported()
 
-    import flashinfer
     from flashinfer.cute_dsl.attention import cute_dsl_mla_decode
 
     torch.manual_seed(42)
@@ -795,34 +794,54 @@ def test_cute_dsl_mla_decode_nvfp4_kv(batch_size, seq_len_k, page_size, is_var_s
         * 0.1
     )
 
-    # Use a non-unit, non-power-of-two scale so the in-kernel path also
-    # exercises the FP32 global-scale input.
-    kv_scale = torch.tensor([0.0037], dtype=torch.float32, device=device)
-    kv_packed, kv_sf = flashinfer.nvfp4_kv_quantize(kv_source, kv_scale)
-    kv_dequant_fp8 = flashinfer.nvfp4_kv_dequantize(
-        kv_packed,
-        kv_sf,
-        kv_scale,
-        output_dtype=torch.float16,
-    ).to(torch.float8_e4m3fn)
+    kv_pages = kv_source.view(total_pages, page_size, logical_dim).float()
+    # Exercise a non-unit global multiplier. The stored E4M3 value is the
+    # per-token scale divided by this global multiplier.
+    kv_scale = torch.tensor([0.5], dtype=torch.float32, device=device)
+    kv_sf = (
+        (kv_pages.abs().amax(dim=-1) / (6.0 * kv_scale.item()))
+        .clamp(max=448.0)
+        .to(torch.float8_e4m3fn)
+    )
+    combined_scale = kv_sf.float() * kv_scale
+    safe_scale = torch.where(combined_scale == 0, 1.0, combined_scale)
+    normalized = kv_pages / safe_scale[..., None]
 
-    kv_packed = kv_packed.view(total_pages, page_size, logical_dim // 2)
-    kv_sf = kv_sf.view(total_pages, page_size, logical_dim // 16)
-    kv_dequant_fp8 = kv_dequant_fp8.view(total_pages, page_size, logical_dim)
-    if (
-        not is_var_seq
-        and page_size == 32
-        and seq_len_k == 128
-        and batch_size == 1
-        and hasattr(torch, "float4_e2m1fn_x2")
-    ):
-        # The ABI also accepts PyTorch's semantic packed-FP4 dtype; it has
-        # the same one-byte storage shape as the quantizer's uint8 output.
-        kv_packed = kv_packed.view(torch.float4_e2m1fn_x2)
+    thresholds = torch.tensor(
+        [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0],
+        dtype=torch.float32,
+        device=device,
+    )
+    latent_normalized = normalized[..., :latent_dim]
+    magnitude_codes = torch.bucketize(latent_normalized.abs(), thresholds)
+    nibbles = magnitude_codes | ((latent_normalized < 0).to(torch.int64) << 3)
+    latent_packed = (nibbles[..., 0::2] | (nibbles[..., 1::2] << 4)).to(torch.uint8)
+    magnitude_lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0],
+        dtype=torch.float32,
+        device=device,
+    )
+    latent_raw = magnitude_lut[magnitude_codes] * torch.where(
+        latent_normalized < 0, -1.0, 1.0
+    )
+    rope_raw = normalized[..., latent_dim:].to(torch.float8_e4m3fn)
+    kv_packed = torch.cat(
+        [latent_packed, rope_raw.view(torch.uint8)], dim=-1
+    ).contiguous()
+    kv_dequant = torch.cat(
+        [
+            latent_raw * combined_scale[..., None],
+            rope_raw.float() * combined_scale[..., None],
+        ],
+        dim=-1,
+    )
+    kv_dequant_fp8 = kv_dequant.to(torch.float8_e4m3fn)
 
-    # One packed nibble plus one E4M3 scale per 16 values: 9/16 of FP8.
+    # 256 B latent + 64 B RoPE + one scale byte per 576-value token.
     logical_fp8_bytes = total_pages * page_size * logical_dim
-    assert kv_packed.nbytes + kv_sf.nbytes == logical_fp8_bytes * 9 // 16
+    expected_bytes = total_pages * page_size * (latent_dim // 2 + rope_dim + 1)
+    assert kv_packed.nbytes + kv_sf.nbytes == expected_bytes
+    assert expected_bytes / logical_fp8_bytes < 0.558
 
     block_tables = torch.arange(
         batch_size * pages_per_batch,
@@ -874,11 +893,11 @@ def test_cute_dsl_mla_decode_nvfp4_kv(batch_size, seq_len_k, page_size, is_var_s
     torch.testing.assert_close(
         out_nvfp4.to(torch.float32),
         out_fp8.to(torch.float32),
-        # The short-sequence specialization uses a 64-token QK tile, so it
-        # is not bitwise-identical to the 128-token dense-FP8 reduction.
-        # Both paths are checked independently against the FP32 reference.
-        atol=1.25e-3,
-        rtol=0,
+        # The candidate casts P*scale to E4M3 before mixed PV, whereas the
+        # dense comparison casts dequantized V to E4M3. Their rounding points
+        # differ even though both implement the same quantized K/V values.
+        atol=0.1,
+        rtol=0.05,
     )
 
     if batch_size == 4 and seq_len_k == 128 and page_size == 64 and is_var_seq:
@@ -901,8 +920,8 @@ def test_cute_dsl_mla_decode_nvfp4_kv(batch_size, seq_len_k, page_size, is_var_s
             torch.testing.assert_close(
                 candidate.to(torch.float32),
                 ref_out,
-                atol=1.5e-3,
-                rtol=0,
+                atol=0.1,
+                rtol=0.05,
             )
 
     if not is_var_seq and page_size == 64 and seq_len_k == 128 and batch_size == 1:

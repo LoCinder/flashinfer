@@ -303,14 +303,9 @@ def make_paged_tiled_tma_atom(
 
     tma_format = None
     if internal_type is not None:
-        use_unpack = (
-            internal_type.width == 8
-            and gmem.element_type.width < 8
-        )
+        use_unpack = internal_type.width == 8 and gmem.element_type.width < 8
         internal_mlir_type = (
-            gmem.element_type.mlir_type
-            if use_unpack
-            else internal_type.mlir_type
+            gmem.element_type.mlir_type if use_unpack else internal_type.mlir_type
         )
         tma_format = _cute_nvgpu_ir.TmaDataFormat(
             _cute_nvgpu_ir.get_default_tma_format(internal_mlir_type, use_unpack)
@@ -647,10 +642,11 @@ def build_mla_fp8_launch_params(
     k_major_mode = OperandMajorMode.K
     v_major_mode = OperandMajorMode.MN
     p_major_mode = OperandMajorMode.K
-    # F8F6F4 consumes an unpacked low-precision SMEM representation.  TMA
-    # expands each packed E2M1 nibble into one byte; the MMA descriptor still
-    # carries Float4E2M1FN as the mathematical operand type.
+    # F8F6F4 consumes an unpacked low-precision SMEM representation. TMA
+    # expands each packed E2M1 latent nibble into one byte. RoPE remains E4M3
+    # so the original 64-d FP8 MMA path stays legal and numerically complete.
     kv_smem_dtype = cutlass.Uint8 if config.is_nvfp4 else k_dtype
+    rope_smem_dtype = q_dtype if config.is_nvfp4 else k_dtype
 
     qk_tiled_mma = sm100_utils.make_trivial_tiled_mma(
         q_dtype,
@@ -660,6 +656,19 @@ def build_mla_fp8_launch_params(
         config.acc_dtype,
         cta_group,
         config.mma_qk_tiler[:2],
+    )
+    qk_rope_tiled_mma = (
+        sm100_utils.make_trivial_tiled_mma(
+            q_dtype,
+            q_dtype,
+            q_major_mode,
+            k_major_mode,
+            config.acc_dtype,
+            cta_group,
+            config.mma_qk_tiler[:2],
+        )
+        if config.is_nvfp4
+        else qk_tiled_mma
     )
     pv_tiled_mma = sm100_utils.make_trivial_tiled_mma(
         q_dtype,
@@ -689,7 +698,7 @@ def build_mla_fp8_launch_params(
         (None, None, None, config.iterations_qk_latent),
     )
     q_rope_smem_layout_staged = sm100_utils.make_smem_layout_a(
-        qk_tiled_mma,
+        qk_rope_tiled_mma,
         config.mma_qk_rope_tiler,
         q_dtype,
         config.load_q_stage,
@@ -728,9 +737,9 @@ def build_mla_fp8_launch_params(
 
     # --- KC-rope SMEM: separate buffer ---
     kc_rope_smem_layout_staged = sm100_utils.make_smem_layout_b(
-        qk_tiled_mma,
+        qk_rope_tiled_mma,
         config.mma_qk_rope_tiler,
-        kv_smem_dtype,
+        rope_smem_dtype,
         config.load_k_stage,
     )
     kc_rope_smem_layout_for_tma = sm100_utils.make_smem_layout(
@@ -739,7 +748,7 @@ def build_mla_fp8_launch_params(
             config.mma_qk_rope_tiler[0] // qk_tiled_mma.thr_id.shape,
             config.mma_qk_rope_tiler[2],
         ),
-        kv_smem_dtype,
+        rope_smem_dtype,
         config.load_k_stage,
     )
     kc_rope_smem_layout_for_tma = cute.tiled_divide(
@@ -813,7 +822,7 @@ def build_mla_fp8_launch_params(
         q_rope,
         q_rope_smem_layout,
         config.mma_qk_rope_tiler,
-        qk_tiled_mma,
+        qk_rope_tiled_mma,
         cta_layout_vmnk.shape,
     )
 
@@ -838,10 +847,9 @@ def build_mla_fp8_launch_params(
         c_rope,
         kc_rope_smem_layout,
         (config.mma_qk_rope_tiler[1], config.mma_qk_rope_tiler[2]),
-        qk_tiled_mma,
+        qk_rope_tiled_mma,
         config.page_size,
         is_k_load=True,
-        internal_type=kv_smem_dtype if config.is_nvfp4 else None,
     )
 
     vc_smem_layout = cute.select(vc_smem_layout_for_tma, mode=[0])
@@ -881,19 +889,13 @@ def build_mla_fp8_launch_params(
     )
     kc_rope_copy_size = (
         cute.size_in_bytes(
-            k_dtype,
+            rope_smem_dtype,
             cute.select(kc_rope_smem_layout_staged, mode=[0, 1, 2]),
         )
         * cute.size(qk_tiled_mma.thr_id.shape)
         * config.iterations_qk_rope
     )
-    # Raw E2M1 RoPE has K=64, but Blackwell unpack-TMA/F8F6F4 requires
-    # 128-element alignment for a K-major F4 operand.  The ceiling probe keeps
-    # the RoPE MMA slot but deliberately omits this one TMA copy; the latent
-    # K and all V bytes still use native unpack TMA.
-    tma_copy_kc_bytes = kc_latent_copy_size + (
-        0 if config.is_nvfp4 else kc_rope_copy_size
-    )
+    tma_copy_kc_bytes = kc_latent_copy_size + kc_rope_copy_size
 
     tma_copy_vc_bytes = (
         cute.size_in_bytes(
@@ -932,7 +934,7 @@ def build_mla_fp8_launch_params(
         ]
         smem_kc_rope: cute.struct.Align[
             cute.struct.MemRange[
-                kv_smem_dtype, cute.cosize(kc_rope_smem_layout_staged)
+                rope_smem_dtype, cute.cosize(kc_rope_smem_layout_staged)
             ],
             align,
         ]

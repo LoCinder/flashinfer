@@ -21,7 +21,7 @@ Extracted from MLADecodeFP16Kernel.compute / softmax / exchange_p_cor_metadata.
 """
 
 import math
-from typing import Type
+from typing import Optional, Type
 
 import cutlass
 import cutlass.cute as cute
@@ -66,6 +66,8 @@ class MLAComputeRole:
         self.tmem_o_offset = config.tmem_o_offset
         self.correction_factor_offset = config.correction_factor_offset
         self.is_var_split_kv = config.is_var_split_kv
+        self.use_token_scale = config.is_nvfp4
+        self.page_size = config.page_size
 
         self.variant = fusion.variant
         self.has_score_mod = fusion.variant.has_score_mod
@@ -176,6 +178,22 @@ class MLAComputeRole:
     # ------------------------------------------------------------------
 
     @cute.jit
+    def _load_token_scale(
+        self,
+        softmax_params: SimpleNamespace,
+        batch_idx: cutlass.Int32,
+        kv_idx: cutlass.Int32,
+    ) -> cutlass.Float32:
+        """Load the scale for one logical KV token through the page table."""
+        page_slot = kv_idx // self.page_size
+        token_in_page = kv_idx - page_slot * self.page_size
+        physical_page = softmax_params.mPT[page_slot, batch_idx]
+        return (
+            softmax_params.mTokenSF[token_in_page, physical_page].to(cutlass.Float32)
+            * softmax_params.token_global_scale
+        )
+
+    @cute.jit
     def softmax(
         self,
         common_params: SimpleNamespace,
@@ -252,6 +270,11 @@ class MLAComputeRole:
             )
 
         tTR_rAcc = cute.make_fragment_like(tTR_tS, self.acc_dtype)
+        tTR_rTokenScale = (
+            cute.make_fragment_like(tTR_tS, self.acc_dtype)
+            if cutlass.const_expr(self.use_token_scale)
+            else None
+        )
 
         row_max_new = row_max
         arch = BaseDSL._get_dsl().get_arch_enum()
@@ -307,6 +330,33 @@ class MLAComputeRole:
                 )
             else:
                 row_max_new = cute.arch.fmax(row_max_new, tTR_rMax[0])
+
+        # The raw latent and normalized RoPE both omit the shared token scale.
+        # Restore it on QK scores before softmax. Keep the same scale fragment
+        # live so it can later be absorbed into P for raw-E2M1 PV.
+        if cutlass.const_expr(self.use_token_scale):
+            row_max_new = row_max
+            for i in cutlass.range_constexpr(cute.size(tTR_rAcc)):
+                kv_idx = tTR_tS[i][1] + self.mma_qk_tiler[1] * k_index
+                tTR_rTokenScale[i] = self.acc_dtype(0.0)
+                if is_last_tile:
+                    if cute.elem_less(kv_idx, common_params.K):
+                        tTR_rTokenScale[i] = self._load_token_scale(
+                            softmax_params,
+                            common_params.batch_idx,
+                            kv_idx,
+                        )
+                        tTR_rAcc[i] = tTR_rAcc[i] * tTR_rTokenScale[i]
+                    else:
+                        tTR_rAcc[i] = -self.acc_dtype.inf
+                else:
+                    tTR_rTokenScale[i] = self._load_token_scale(
+                        softmax_params,
+                        common_params.batch_idx,
+                        kv_idx,
+                    )
+                    tTR_rAcc[i] = tTR_rAcc[i] * tTR_rTokenScale[i]
+            row_max_new = tTR_rAcc.load().reduce(cute.ReductionOp.MAX, row_max_new, 0)
 
         # Per-element score modification (e.g. ALiBi bias, soft-capping).
         # Applied after masking, before row_max finalization.  When active,
@@ -377,8 +427,13 @@ class MLAComputeRole:
             tTR_rAcc[i] = cute.math.exp2(tTR_rAcc[i], fastmath=True)
 
         tTR_rS = cute.make_fragment_like(tTR_tS, self.q_dtype)
-
-        tTR_rS.store(tTR_rAcc.load().to(self.q_dtype))
+        if cutlass.const_expr(self.use_token_scale):
+            tTR_rPScaled = cute.make_fragment_like(tTR_tS, self.acc_dtype)
+            for i in cutlass.range_constexpr(cute.size(tTR_rAcc)):
+                tTR_rPScaled[i] = tTR_rAcc[i] * tTR_rTokenScale[i]
+            tTR_rS.store(tTR_rPScaled.load().to(self.q_dtype))
+        else:
+            tTR_rS.store(tTR_rAcc.load().to(self.q_dtype))
 
         # store P to SMEM
         sP = softmax_params.sP[None, None, None, (None, p_mma_handle.index)]
@@ -475,6 +530,9 @@ class MLAComputeRole:
         mAccO: cute.Tensor,
         mO: cute.Tensor,
         mCL: cute.Tensor,
+        mTokenSF: Optional[cute.Tensor],
+        mPT: cute.Tensor,
+        token_global_scale: cutlass.Float32,
         K: cutlass.Int32,
         L: cutlass.Int32,
         tiled_mma_qk: cute.TiledMma,
@@ -529,6 +587,9 @@ class MLAComputeRole:
                     tiled_mma_qk=tiled_mma_qk,
                     sP=sP,
                     softmax_scale_log2=softmax_scale_log2,
+                    mTokenSF=mTokenSF,
+                    mPT=mPT,
+                    token_global_scale=token_global_scale,
                 )
                 k_tile_total = cute.ceil_div(
                     compute_common_params.K, self.mma_qk_tiler[1]

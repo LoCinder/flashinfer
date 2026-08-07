@@ -35,8 +35,6 @@ from ..mla_decode import BlackwellMultiLatentAttentionForward
 from ..mla_decode_fp8 import BlackwellMultiLatentAttentionForwardFP8
 from ..mla_config import MLAConfig
 
-_TORCH_FP4_DTYPE = getattr(torch, "float4_e2m1fn_x2", None)
-
 _DEFAULT_MMA_QK_TILE_N = 128
 _NVFP4_SHORT_MMA_QK_TILE_N = 64
 _NVFP4_SHORT_MAX_SEQ_LEN = 2048
@@ -185,12 +183,13 @@ def _make_mla_fake_tensors(
         stride=(cute.sym_int(), cute.sym_int(), cute.sym_int(), 1),
         assumed_align=16,
     )
-    # TVM-FFI sees torch.float4_e2m1fn_x2 as one packed byte per tensor
-    # element.  Keep the public ABI byte-addressed and recast to logical
-    # Float4 inside the kernel, where the last dimension is expanded by 2.
+    # The per-token-scale path has a mixed byte-addressed cache row:
+    # packed E2M1 latent followed by normalized E4M3 RoPE.  Only the latent
+    # slice is recast to logical Float4 inside the kernel.
     kv_storage_dtype = cutlass.Uint8 if use_nvfp4 else cutlass_dtype
     latent_shape = kv_lora_rank // 2 if use_nvfp4 else sym_latent
-    rope_shape = qk_rope_head_dim // 2 if use_nvfp4 else sym_rope
+    rope_storage_dtype = cutlass_dtype
+    rope_shape = qk_rope_head_dim if use_nvfp4 else sym_rope
     c_latent_fake = cute.runtime.make_fake_tensor(
         kv_storage_dtype,
         (sym_kv_batch, sym_seq_kv, latent_shape),
@@ -198,7 +197,7 @@ def _make_mla_fake_tensors(
         assumed_align=16,
     )
     c_rope_fake = cute.runtime.make_fake_tensor(
-        kv_storage_dtype,
+        rope_storage_dtype,
         (sym_kv_batch, sym_seq_kv, rope_shape),
         stride=(cute.sym_int(), cute.sym_int(), 1),
         assumed_align=16,
@@ -206,16 +205,11 @@ def _make_mla_fake_tensors(
     if use_nvfp4:
         c_latent_sf_fake = cute.runtime.make_fake_tensor(
             cutlass.Float8E4M3FN,
-            (sym_kv_batch, sym_seq_kv, kv_lora_rank // 16),
-            stride=(cute.sym_int(), cute.sym_int(), 1),
+            (sym_kv_batch, sym_seq_kv),
+            stride=(cute.sym_int(), 1),
             assumed_align=16,
         )
-        c_rope_sf_fake = cute.runtime.make_fake_tensor(
-            cutlass.Float8E4M3FN,
-            (sym_kv_batch, sym_seq_kv, qk_rope_head_dim // 16),
-            stride=(cute.sym_int(), cute.sym_int(), 1),
-            assumed_align=16,
-        )
+        c_rope_sf_fake = None
         kv_scale_fake = cute.runtime.make_fake_compact_tensor(
             cutlass.Float32,
             (1,),
@@ -539,9 +533,9 @@ class BatchMLADecodeCuteDSLWrapper:
             Attention variant (ALiBi, SoftCapping, AttentionWithSink, etc.).
             None uses standard softmax attention.
         kv_dtype : Optional[torch.dtype]
-            KV storage dtype. Defaults to ``q_dtype``. Pass ``torch.uint8`` or
-            ``torch.float4_e2m1fn_x2`` for packed NVFP4 KV; the query must
-            remain ``torch.float8_e4m3fn``.
+            KV storage dtype. Defaults to ``q_dtype``. Pass ``torch.uint8`` for
+            the experimental per-token-scale cache: packed E2M1 latent followed
+            by normalized E4M3 RoPE. The query must remain E4M3.
         """
         self._kv_lora_rank = kv_lora_rank
         self._qk_rope_head_dim = qk_rope_head_dim
@@ -549,17 +543,15 @@ class BatchMLADecodeCuteDSLWrapper:
         self._page_size = page_size
         self._q_dtype = q_dtype
         self._kv_dtype = q_dtype if kv_dtype is None else kv_dtype
-        self._use_nvfp4 = self._kv_dtype == torch.uint8 or (
-            _TORCH_FP4_DTYPE is not None and self._kv_dtype == _TORCH_FP4_DTYPE
-        )
+        self._use_nvfp4 = self._kv_dtype == torch.uint8
         if self._use_nvfp4 and q_dtype != torch.float8_e4m3fn:
             raise ValueError(
-                "NVFP4 KV is currently supported only with an FP8 E4M3 query"
+                "raw-E2M1 KV is currently supported only with an FP8 E4M3 query"
             )
         if not self._use_nvfp4 and self._kv_dtype != q_dtype:
             raise ValueError(
-                "kv_dtype must match q_dtype unless it is packed NVFP4 "
-                f"(uint8 or float4_e2m1fn_x2), got q_dtype={q_dtype} and "
+                "kv_dtype must match q_dtype unless it is the uint8 raw-E2M1 "
+                f"per-token-scale format, got q_dtype={q_dtype} and "
                 f"kv_dtype={self._kv_dtype}"
             )
         if out_dtype is not None:
@@ -670,22 +662,21 @@ class BatchMLADecodeCuteDSLWrapper:
                 f"q.dtype={q.dtype} does not match the planned q_dtype={self._q_dtype}"
             )
         if self._use_nvfp4:
-            is_fp4_storage = kv_cache.dtype == torch.uint8 or (
-                _TORCH_FP4_DTYPE is not None and kv_cache.dtype == _TORCH_FP4_DTYPE
-            )
-            if not is_fp4_storage:
+            if kv_cache.dtype != torch.uint8:
                 raise ValueError(
-                    "packed NVFP4 kv_cache must have dtype torch.uint8 or "
-                    f"torch.float4_e2m1fn_x2, got {kv_cache.dtype}"
+                    "raw-E2M1 per-token-scale kv_cache must have dtype "
+                    f"torch.uint8, got {kv_cache.dtype}"
                 )
             if kv_cache_sf is None or kv_scale is None:
-                raise ValueError("NVFP4 KV requires kv_cache_sf and kv_scale")
+                raise ValueError(
+                    "raw-E2M1 KV requires per-token kv_cache_sf and kv_scale"
+                )
             if kv_cache_sf.dtype not in {
                 torch.uint8,
                 torch.float8_e4m3fn,
             }:
                 raise ValueError(
-                    "kv_cache_sf must contain E4M3 bytes "
+                    "kv_cache_sf must contain one E4M3 scale per token "
                     f"(uint8 or float8_e4m3fn), got {kv_cache_sf.dtype}"
                 )
             if kv_scale.dtype != torch.float32 or kv_scale.numel() != 1:
@@ -736,10 +727,10 @@ class BatchMLADecodeCuteDSLWrapper:
         out : Optional[torch.Tensor]
             Pre-allocated output [B, q_len, H, kv_lora_rank].
         kv_cache_sf : Optional[torch.Tensor]
-            Linear E4M3 block scales, shape
-            ``[num_pages, page_size, D_total / 16]``. Required for NVFP4.
+            One E4M3 scale per token, shape ``[num_pages, page_size]``.
+            Required for the raw-E2M1 per-token-scale format.
         kv_scale : Optional[torch.Tensor]
-            One-element FP32 global dequantization scale. Required for NVFP4.
+            One-element FP32 global multiplier for ``kv_cache_sf``.
 
         Returns
         -------
@@ -782,33 +773,27 @@ class BatchMLADecodeCuteDSLWrapper:
         q_rope_k = q[..., self._kv_lora_rank :]
 
         if self._use_nvfp4:
-            if kv_cache_sf.dim() == 4:
+            if kv_cache_sf.dim() == 3:
                 if kv_cache_sf.shape[1] != 1:
                     raise ValueError(
-                        "Expected 4D kv_cache_sf shape [num_pages, 1, page_size, D/16]"
+                        "Expected kv_cache_sf shape [num_pages, 1, page_size]"
                     )
                 kv_cache_sf = kv_cache_sf.squeeze(1)
-            elif kv_cache_sf.dim() != 3:
+            elif kv_cache_sf.dim() != 2:
                 raise ValueError(
-                    f"kv_cache_sf must be 3D or 4D, got ndim={kv_cache_sf.dim()}"
+                    f"kv_cache_sf must be 2D or 3D, got ndim={kv_cache_sf.dim()}"
                 )
 
-            expected_packed_dim = (self._kv_lora_rank + self._qk_rope_head_dim) // 2
-            expected_sf_dim = (self._kv_lora_rank + self._qk_rope_head_dim) // 16
-            if kv_cache.shape[-1] != expected_packed_dim:
+            expected_storage_dim = self._kv_lora_rank // 2 + self._qk_rope_head_dim
+            if kv_cache.shape[-1] != expected_storage_dim:
                 raise ValueError(
-                    f"packed kv_cache.shape[-1]={kv_cache.shape[-1]}, "
-                    f"expected {expected_packed_dim}"
+                    f"mixed kv_cache.shape[-1]={kv_cache.shape[-1]}, "
+                    f"expected {expected_storage_dim}"
                 )
-            if kv_cache_sf.shape[-1] != expected_sf_dim:
+            if kv_cache_sf.shape != kv_cache.shape[:2]:
                 raise ValueError(
-                    f"kv_cache_sf.shape[-1]={kv_cache_sf.shape[-1]}, "
-                    f"expected {expected_sf_dim}"
-                )
-            if kv_cache_sf.shape[:2] != kv_cache.shape[:2]:
-                raise ValueError(
-                    "kv_cache_sf must match kv_cache's page count and page size, "
-                    f"got {tuple(kv_cache_sf.shape[:2])} and "
+                    "kv_cache_sf must contain one scale per cache token, "
+                    f"got {tuple(kv_cache_sf.shape)} and "
                     f"{tuple(kv_cache.shape[:2])}"
                 )
             if (
@@ -820,18 +805,16 @@ class BatchMLADecodeCuteDSLWrapper:
                     "q, kv_cache, kv_cache_sf, and kv_scale must be on one device"
                 )
             if not kv_cache.is_contiguous() or not kv_cache_sf.is_contiguous():
-                raise ValueError("NVFP4 kv_cache and kv_cache_sf must be contiguous")
+                raise ValueError("raw-E2M1 kv_cache and kv_cache_sf must be contiguous")
 
             # Pass packed bytes through TVM-FFI.  The kernel recasts the
             # pointer to Float4 and restores the logical last dimension.
             kv_cache_u8 = kv_cache.view(torch.uint8)
-            kv_cache_sf_fp8 = kv_cache_sf.view(torch.float8_e4m3fn)
             latent_packed = self._kv_lora_rank // 2
-            latent_sf = self._kv_lora_rank // 16
             c_latent_k = kv_cache_u8[:, :, :latent_packed]
-            c_rope_k = kv_cache_u8[:, :, latent_packed:]
-            c_latent_sf_k = kv_cache_sf_fp8[:, :, :latent_sf]
-            c_rope_sf_k = kv_cache_sf_fp8[:, :, latent_sf:]
+            c_rope_k = kv_cache_u8[:, :, latent_packed:].view(torch.float8_e4m3fn)
+            c_latent_sf_k = kv_cache_sf.view(torch.float8_e4m3fn)
+            c_rope_sf_k = None
         else:
             c_latent_k = kv_cache[:, :, : self._kv_lora_rank]
             c_rope_k = kv_cache[:, :, self._kv_lora_rank :]
@@ -985,8 +968,9 @@ def cute_dsl_mla_decode(
         [B, q_len, H, D_qk] where D_qk = kv_lora_rank + qk_rope_head_dim
     kv_cache : torch.Tensor
         Dense KV has shape ``[num_pages, page_size, D_ckv + D_kpe]``.
-        Packed NVFP4 KV has half that last dimension. Both forms also accept
-        a singleton head axis: ``[num_pages, 1, page_size, storage_dim]``.
+        The raw-E2M1 per-token-scale format has storage dimension
+        ``D_ckv / 2 + D_kpe``: packed latent followed by normalized E4M3
+        RoPE. Both forms also accept a singleton head axis.
     workspace_buffer : torch.Tensor
         Pre-allocated workspace buffer (int8 or uint8). Required size depends on batch size
         and split_kv (auto-computed from B, q_len, and number of SMs):
@@ -1035,11 +1019,10 @@ def cute_dsl_mla_decode(
         cast to float32 internally.  When ``None`` (default), runs standard
         softmax attention.
     kv_cache_sf : Optional[torch.Tensor], default=None
-        Linear E4M3 scales for packed NVFP4 KV, with shape
-        ``[num_pages, page_size, (D_ckv + D_kpe) / 16]``.  Supplying this
-        together with ``kv_scale`` selects the modular NVFP4 path.
+        One E4M3 scale per token, shape ``[num_pages, page_size]``. Supplying
+        this together with ``kv_scale`` selects the raw-E2M1 path.
     kv_scale : Optional[torch.Tensor], default=None
-        One-element FP32 global dequantization scale for packed NVFP4 KV.
+        One-element FP32 global multiplier for ``kv_cache_sf``.
 
     Returns
     -------
@@ -1053,16 +1036,13 @@ def cute_dsl_mla_decode(
     use_nvfp4 = kv_cache_sf is not None or kv_scale is not None
     if use_nvfp4:
         if kv_cache_sf is None or kv_scale is None:
-            raise ValueError("NVFP4 KV requires both kv_cache_sf and kv_scale")
+            raise ValueError("raw-E2M1 KV requires per-token kv_cache_sf and kv_scale")
         if query.dtype != torch.float8_e4m3fn:
-            raise ValueError("NVFP4 KV currently requires an FP8 E4M3 query")
-        is_fp4_storage = kv_cache.dtype == torch.uint8 or (
-            _TORCH_FP4_DTYPE is not None and kv_cache.dtype == _TORCH_FP4_DTYPE
-        )
-        if not is_fp4_storage:
+            raise ValueError("raw-E2M1 KV currently requires an FP8 E4M3 query")
+        if kv_cache.dtype != torch.uint8:
             raise ValueError(
-                "packed NVFP4 kv_cache must have dtype torch.uint8 or "
-                f"torch.float4_e2m1fn_x2, got {kv_cache.dtype}"
+                "raw-E2M1 per-token-scale kv_cache must have dtype "
+                f"torch.uint8, got {kv_cache.dtype}"
             )
         if kv_cache_sf.dtype not in {torch.uint8, torch.float8_e4m3fn}:
             raise ValueError(
@@ -1104,36 +1084,28 @@ def cute_dsl_mla_decode(
     q_latent_k = query[..., :kv_lora_rank]
     q_rope_k = query[..., kv_lora_rank:]
 
-    # KV cache slices.  NVFP4 stays packed in global memory and is expanded
-    # directly into the existing FP8 MMA operand tiles inside the kernel.
+    # KV cache slices. Latent stays packed E2M1 while RoPE is E4M3 normalized
+    # by the same per-token scale. Both are consumed directly by MMA.
     if use_nvfp4:
-        if kv_cache_sf.dim() == 4:
+        if kv_cache_sf.dim() == 3:
             if kv_cache_sf.shape[1] != 1:
-                raise ValueError(
-                    "Expected 4D kv_cache_sf shape [num_pages, 1, page_size, D/16]"
-                )
+                raise ValueError("Expected kv_cache_sf shape [num_pages, 1, page_size]")
             kv_cache_sf = kv_cache_sf.squeeze(1)
-        elif kv_cache_sf.dim() != 3:
+        elif kv_cache_sf.dim() != 2:
             raise ValueError(
-                f"kv_cache_sf must be 3D or 4D, got ndim={kv_cache_sf.dim()}"
+                f"kv_cache_sf must be 2D or 3D, got ndim={kv_cache_sf.dim()}"
             )
 
-        logical_dim = kv_lora_rank + qk_rope_head_dim
-        expected_packed_dim = logical_dim // 2
-        expected_sf_dim = logical_dim // 16
-        if kv_cache.shape[-1] != expected_packed_dim:
+        expected_storage_dim = kv_lora_rank // 2 + qk_rope_head_dim
+        if kv_cache.shape[-1] != expected_storage_dim:
             raise ValueError(
-                f"packed kv_cache.shape[-1]={kv_cache.shape[-1]}, "
-                f"expected {expected_packed_dim}"
+                f"mixed kv_cache.shape[-1]={kv_cache.shape[-1]}, "
+                f"expected {expected_storage_dim}"
             )
-        if kv_cache_sf.shape != (
-            kv_cache.shape[0],
-            kv_cache.shape[1],
-            expected_sf_dim,
-        ):
+        if kv_cache_sf.shape != kv_cache.shape[:2]:
             raise ValueError(
-                "kv_cache_sf must have shape "
-                f"({kv_cache.shape[0]}, {kv_cache.shape[1]}, {expected_sf_dim}), "
+                "kv_cache_sf must contain one scale per cache token, "
+                f"expected {tuple(kv_cache.shape[:2])}, "
                 f"got {tuple(kv_cache_sf.shape)}"
             )
         if kv_cache.device != query.device or kv_cache_sf.device != query.device:
@@ -1141,16 +1113,14 @@ def cute_dsl_mla_decode(
         if kv_scale.device != query.device:
             raise ValueError("kv_scale must be on the same device as query")
         if not kv_cache.is_contiguous() or not kv_cache_sf.is_contiguous():
-            raise ValueError("NVFP4 kv_cache and kv_cache_sf must be contiguous")
+            raise ValueError("raw-E2M1 kv_cache and kv_cache_sf must be contiguous")
 
         kv_cache_u8 = kv_cache.view(torch.uint8)
-        kv_cache_sf_fp8 = kv_cache_sf.view(torch.float8_e4m3fn)
         latent_packed = kv_lora_rank // 2
-        latent_sf = kv_lora_rank // 16
         c_latent_k = kv_cache_u8[:, :, :latent_packed]
-        c_rope_k = kv_cache_u8[:, :, latent_packed:]
-        c_latent_sf_k = kv_cache_sf_fp8[:, :, :latent_sf]
-        c_rope_sf_k = kv_cache_sf_fp8[:, :, latent_sf:]
+        c_rope_k = kv_cache_u8[:, :, latent_packed:].view(torch.float8_e4m3fn)
+        c_latent_sf_k = kv_cache_sf.view(torch.float8_e4m3fn)
+        c_rope_sf_k = None
     else:
         c_latent_k = kv_cache[:, :, :kv_lora_rank]
         c_rope_k = kv_cache[:, :, kv_lora_rank:]

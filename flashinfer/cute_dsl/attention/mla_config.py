@@ -55,9 +55,9 @@ class MLAConfig:
 
     # FP8 flag — selects FP8-specific tiler, stages, and register budgets
     is_fp8: bool = False
-    # NVFP4 KV flag — Q and the MMA path remain FP8, while KV is stored as
-    # packed E2M1 plus one E4M3 scale per 16 logical elements.  The loader
-    # expands each tile directly into the existing FP8 MMA SMEM layouts.
+    # Raw-E2M1 KV flag — latent K/V is packed E2M1 and shares one E4M3 scale
+    # per token.  K-RoPE is normalized by the same scale but stored as E4M3,
+    # so its native 64-d FP8 MMA can be preserved without a second KV copy.
     is_nvfp4: bool = False
 
     # Pipeline stage counts — shared between FP16 and FP8
