@@ -269,6 +269,7 @@ def make_paged_tiled_tma_atom(
     tiled_mma: cute.TiledMma,
     page_size: int,
     is_k_load: bool,
+    internal_type=None,
 ):
     """Create a paged TMA atom for tiled memory access with page table indirection.
 
@@ -300,12 +301,27 @@ def make_paged_tiled_tma_atom(
     cta_v_map = cute.select(cta_v_map, mode=[0])
     from cutlass._mlir.dialects import cute_nvgpu as _cute_nvgpu_ir
 
+    tma_format = None
+    if internal_type is not None:
+        use_unpack = (
+            internal_type.width == 8
+            and gmem.element_type.width < 8
+        )
+        internal_mlir_type = (
+            gmem.element_type.mlir_type
+            if use_unpack
+            else internal_type.mlir_type
+        )
+        tma_format = _cute_nvgpu_ir.TmaDataFormat(
+            _cute_nvgpu_ir.get_default_tma_format(internal_mlir_type, use_unpack)
+        )
     res = _cute_nvgpu_ir.atom_make_non_exec_tiled_tma_load(
         gmem.value,
         smem_layout.value,
         cta_v_map,
         tma_load_op._to_ir(),
         num_multicast=1,
+        tma_format=tma_format,
     )
     return cute.CopyAtom(
         tma_load_op, cpasync.CopyBulkTensorTileG2SNonExecTrait(res[0])
@@ -631,9 +647,14 @@ def build_mla_fp8_launch_params(
     k_major_mode = OperandMajorMode.K
     v_major_mode = OperandMajorMode.MN
     p_major_mode = OperandMajorMode.K
+    # F8F6F4 consumes an unpacked low-precision SMEM representation.  TMA
+    # expands each packed E2M1 nibble into one byte; the MMA descriptor still
+    # carries Float4E2M1FN as the mathematical operand type.
+    kv_smem_dtype = cutlass.Uint8 if config.is_nvfp4 else k_dtype
 
     qk_tiled_mma = sm100_utils.make_trivial_tiled_mma(
         q_dtype,
+        k_dtype,
         q_major_mode,
         k_major_mode,
         config.acc_dtype,
@@ -641,6 +662,7 @@ def build_mla_fp8_launch_params(
         config.mma_qk_tiler[:2],
     )
     pv_tiled_mma = sm100_utils.make_trivial_tiled_mma(
+        q_dtype,
         v_dtype,
         p_major_mode,
         v_major_mode,
@@ -677,17 +699,9 @@ def build_mla_fp8_launch_params(
     kc_latent_smem_layout_staged = sm100_utils.make_smem_layout_b(
         qk_tiled_mma,
         config.mma_qk_tiler,
-        k_dtype,
+        kv_smem_dtype,
         (config.iterations_qk_latent * config.load_k_stage),
     )
-    if cutlass.const_expr(config.is_nvfp4):
-        kc_latent_smem_layout_staged = _make_interleaved_smem_layout_b(
-            qk_tiled_mma,
-            config.mma_qk_tiler,
-            k_dtype,
-            config.iterations_qk_latent * config.load_k_stage,
-            is_k_major=True,
-        )
     kc_page_tile_size = min(
         config.page_size,
         qk_tiled_mma.op.shape_mnk[0] // qk_tiled_mma.thr_id.shape,
@@ -700,7 +714,7 @@ def build_mla_fp8_launch_params(
     kc_latent_smem_layout_for_tma = sm100_utils.make_smem_layout(
         OperandMajorMode.K,
         (config.mma_qk_tiler[0] // qk_tiled_mma.thr_id.shape, config.mma_qk_tiler[2]),
-        k_dtype,
+        kv_smem_dtype,
         (config.iterations_qk_latent * config.load_k_stage),
     )
     kc_latent_smem_layout_for_tma = cute.tiled_divide(
@@ -716,25 +730,17 @@ def build_mla_fp8_launch_params(
     kc_rope_smem_layout_staged = sm100_utils.make_smem_layout_b(
         qk_tiled_mma,
         config.mma_qk_rope_tiler,
-        k_dtype,
+        kv_smem_dtype,
         config.load_k_stage,
     )
-    if cutlass.const_expr(config.is_nvfp4):
-        kc_rope_smem_layout_staged = _make_interleaved_smem_layout_b(
-            qk_tiled_mma,
-            config.mma_qk_rope_tiler,
-            k_dtype,
-            config.load_k_stage,
-            is_k_major=True,
-        )
     kc_rope_smem_layout_for_tma = sm100_utils.make_smem_layout(
         OperandMajorMode.K,
         (
             config.mma_qk_rope_tiler[0] // qk_tiled_mma.thr_id.shape,
             config.mma_qk_rope_tiler[2],
         ),
-        k_dtype,
-        (config.iterations_qk_rope * config.load_k_stage),
+        kv_smem_dtype,
+        config.load_k_stage,
     )
     kc_rope_smem_layout_for_tma = cute.tiled_divide(
         kc_rope_smem_layout_for_tma,
@@ -757,17 +763,9 @@ def build_mla_fp8_launch_params(
     vc_smem_layout_staged = sm100_utils.make_smem_layout_b(
         pv_tiled_mma,
         config.mma_pv_tiler,
-        v_dtype,
+        kv_smem_dtype,
         (config.iterations_pv_k * config.iterations_pv_n * config.load_v_stage),
     )
-    if cutlass.const_expr(config.is_nvfp4):
-        vc_smem_layout_staged = _make_interleaved_smem_layout_b(
-            pv_tiled_mma,
-            config.mma_pv_tiler,
-            v_dtype,
-            config.iterations_pv_k * config.iterations_pv_n * config.load_v_stage,
-            is_k_major=False,
-        )
     vc_smem_layout_staged = cute.logical_divide(
         cute.logical_divide(
             vc_smem_layout_staged,
@@ -779,7 +777,7 @@ def build_mla_fp8_launch_params(
     vc_smem_layout_for_tma = sm100_utils.make_smem_layout(
         OperandMajorMode.MN,
         (config.mma_pv_tiler[1] // pv_tiled_mma.thr_id.shape, config.mma_pv_tiler[2]),
-        v_dtype,
+        kv_smem_dtype,
         (config.iterations_pv_k * config.iterations_pv_n * config.load_v_stage),
     )
     vc_smem_layout_for_tma = cute.tiled_divide(
@@ -819,46 +817,46 @@ def build_mla_fp8_launch_params(
         cta_layout_vmnk.shape,
     )
 
-    tma_atom_c_latent = None
-    tma_tensor_c_latent = c_latent
-    tma_atom_c_rope = None
-    tma_tensor_c_rope = c_rope
-    tma_atom_c_latent_transpose = None
-    tma_tensor_c_latent_transpose = c_latent_transpose
-    if cutlass.const_expr(not config.is_nvfp4):
-        kc_smem_layout = cute.select(kc_latent_smem_layout_for_tma, mode=[0])
-        tma_atom_c_latent, tma_tensor_c_latent = make_paged_tiled_tma_atom(
-            tma_load_op,
-            c_latent,
-            kc_smem_layout,
-            (config.mma_qk_tiler[1], config.mma_qk_tiler[2]),
-            qk_tiled_mma,
-            config.page_size,
-            is_k_load=True,
-        )
-        kc_rope_smem_layout = cute.select(kc_rope_smem_layout_for_tma, mode=[0])
-        tma_atom_c_rope, tma_tensor_c_rope = make_paged_tiled_tma_atom(
-            tma_load_op,
-            c_rope,
-            kc_rope_smem_layout,
-            (config.mma_qk_rope_tiler[1], config.mma_qk_rope_tiler[2]),
-            qk_tiled_mma,
-            config.page_size,
-            is_k_load=True,
-        )
+    # Both dense FP8 and the raw-E2M1 ceiling prototype use paged TMA.
+    # With Float4E2M1FN tensors the descriptor lowers to the sub-byte 16U4
+    # tensor-map format and writes one byte container per E2M1 nibble into the
+    # MMA-compatible SMEM layout.
+    kc_smem_layout = cute.select(kc_latent_smem_layout_for_tma, mode=[0])
+    tma_atom_c_latent, tma_tensor_c_latent = make_paged_tiled_tma_atom(
+        tma_load_op,
+        c_latent,
+        kc_smem_layout,
+        (config.mma_qk_tiler[1], config.mma_qk_tiler[2]),
+        qk_tiled_mma,
+        config.page_size,
+        is_k_load=True,
+        internal_type=kv_smem_dtype if config.is_nvfp4 else None,
+    )
+    kc_rope_smem_layout = cute.select(kc_rope_smem_layout_for_tma, mode=[0])
+    tma_atom_c_rope, tma_tensor_c_rope = make_paged_tiled_tma_atom(
+        tma_load_op,
+        c_rope,
+        kc_rope_smem_layout,
+        (config.mma_qk_rope_tiler[1], config.mma_qk_rope_tiler[2]),
+        qk_tiled_mma,
+        config.page_size,
+        is_k_load=True,
+        internal_type=kv_smem_dtype if config.is_nvfp4 else None,
+    )
 
-        vc_smem_layout = cute.select(vc_smem_layout_for_tma, mode=[0])
-        tma_atom_c_latent_transpose, tma_tensor_c_latent_transpose = (
-            make_paged_tiled_tma_atom(
-                tma_load_op,
-                c_latent_transpose,
-                vc_smem_layout,
-                (config.mma_pv_tiler[1], config.mma_pv_tiler[2]),
-                pv_tiled_mma,
-                config.page_size,
-                is_k_load=False,
-            )
+    vc_smem_layout = cute.select(vc_smem_layout_for_tma, mode=[0])
+    tma_atom_c_latent_transpose, tma_tensor_c_latent_transpose = (
+        make_paged_tiled_tma_atom(
+            tma_load_op,
+            c_latent_transpose,
+            vc_smem_layout,
+            (config.mma_pv_tiler[1], config.mma_pv_tiler[2]),
+            pv_tiled_mma,
+            config.page_size,
+            is_k_load=False,
+            internal_type=kv_smem_dtype if config.is_nvfp4 else None,
         )
+    )
 
     # --- Copy sizes ---
     q_latent_copy_size = (
@@ -873,37 +871,39 @@ def build_mla_fp8_launch_params(
     )
     tma_copy_q_bytes = q_latent_copy_size + q_rope_copy_size
 
-    if cutlass.const_expr(config.is_nvfp4):
-        tma_copy_kc_bytes = 0
-        tma_copy_vc_bytes = 0
-    else:
-        kc_latent_copy_size = (
-            cute.size_in_bytes(
-                k_dtype,
-                cute.select(kc_latent_smem_layout_staged, mode=[0, 1, 2]),
-            )
-            * cute.size(qk_tiled_mma.thr_id.shape)
-            * config.iterations_qk_latent
+    kc_latent_copy_size = (
+        cute.size_in_bytes(
+            k_dtype,
+            cute.select(kc_latent_smem_layout_staged, mode=[0, 1, 2]),
         )
-        kc_rope_copy_size = (
-            cute.size_in_bytes(
-                k_dtype,
-                cute.select(kc_rope_smem_layout_staged, mode=[0, 1, 2]),
-            )
-            * cute.size(qk_tiled_mma.thr_id.shape)
-            * config.iterations_qk_rope
+        * cute.size(qk_tiled_mma.thr_id.shape)
+        * config.iterations_qk_latent
+    )
+    kc_rope_copy_size = (
+        cute.size_in_bytes(
+            k_dtype,
+            cute.select(kc_rope_smem_layout_staged, mode=[0, 1, 2]),
         )
-        tma_copy_kc_bytes = kc_latent_copy_size + kc_rope_copy_size
+        * cute.size(qk_tiled_mma.thr_id.shape)
+        * config.iterations_qk_rope
+    )
+    # Raw E2M1 RoPE has K=64, but Blackwell unpack-TMA/F8F6F4 requires
+    # 128-element alignment for a K-major F4 operand.  The ceiling probe keeps
+    # the RoPE MMA slot but deliberately omits this one TMA copy; the latent
+    # K and all V bytes still use native unpack TMA.
+    tma_copy_kc_bytes = kc_latent_copy_size + (
+        0 if config.is_nvfp4 else kc_rope_copy_size
+    )
 
-        tma_copy_vc_bytes = (
-            cute.size_in_bytes(
-                v_dtype,
-                cute.select(vc_smem_layout_staged, mode=[0, 1, 2]),
-            )
-            * cute.size(pv_tiled_mma.thr_id.shape)
-            * config.iterations_pv_n
-            * config.iterations_pv_k
+    tma_copy_vc_bytes = (
+        cute.size_in_bytes(
+            v_dtype,
+            cute.select(vc_smem_layout_staged, mode=[0, 1, 2]),
         )
+        * cute.size(pv_tiled_mma.thr_id.shape)
+        * config.iterations_pv_n
+        * config.iterations_pv_k
+    )
 
     # --- SharedStorage struct (no page-table buffer) ---
     align = mainloop.buffer_align_bytes
@@ -925,11 +925,15 @@ def build_mla_fp8_launch_params(
             align,
         ]
         smem_kc_latent: cute.struct.Align[
-            cute.struct.MemRange[k_dtype, cute.cosize(kc_latent_smem_layout_staged)],
+            cute.struct.MemRange[
+                kv_smem_dtype, cute.cosize(kc_latent_smem_layout_staged)
+            ],
             align,
         ]
         smem_kc_rope: cute.struct.Align[
-            cute.struct.MemRange[k_dtype, cute.cosize(kc_rope_smem_layout_staged)],
+            cute.struct.MemRange[
+                kv_smem_dtype, cute.cosize(kc_rope_smem_layout_staged)
+            ],
             align,
         ]
         smem_q_latent: cute.struct.Align[
@@ -941,7 +945,7 @@ def build_mla_fp8_launch_params(
             align,
         ]
         smem_vc: cute.struct.Align[
-            cute.struct.MemRange[v_dtype, cute.cosize(vc_smem_layout_staged)],
+            cute.struct.MemRange[kv_smem_dtype, cute.cosize(vc_smem_layout_staged)],
             align,
         ]
         softmax_smem_exchange: cute.struct.MemRange[

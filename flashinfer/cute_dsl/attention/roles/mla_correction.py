@@ -45,6 +45,7 @@ class MLACorrectionRole:
         self,
         config: MLAConfig,
         fusion: AttentionFusion,
+        p_dtype=None,
         v_dtype=None,
         o_dtype=None,
     ):
@@ -64,6 +65,7 @@ class MLACorrectionRole:
         self.is_var_split_kv = config.is_var_split_kv
         self.enable_pdl = config.enable_pdl
         self.per_iteration_mma_o = config.per_iteration_mma_o
+        self.p_dtype = v_dtype if p_dtype is None else p_dtype
         self.v_dtype = v_dtype
         self.o_dtype = o_dtype
 
@@ -108,6 +110,7 @@ class MLACorrectionRole:
         p_major_mode = cute.nvgpu.OperandMajorMode.K
         v_major_mode = cute.nvgpu.OperandMajorMode.MN
         return sm100_utils.make_trivial_tiled_mma(
+            self.p_dtype,
             self.v_dtype,
             p_major_mode,
             v_major_mode,

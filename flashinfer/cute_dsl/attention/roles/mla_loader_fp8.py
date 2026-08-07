@@ -43,6 +43,7 @@ class MLAFP8LoaderKRole:
         self.mma_qk_tiler = config.mma_qk_tiler
         self.mma_qk_rope_tiler = config.mma_qk_rope_tiler
         self.page_size = config.page_size
+        self.is_nvfp4 = config.is_nvfp4
         self.is_var_split_kv = config.is_var_split_kv
         self.iterations_qk_latent = config.iterations_qk_latent
         self.iterations_qk_rope = config.iterations_qk_rope
@@ -234,14 +235,15 @@ class MLAFP8LoaderKRole:
                     tma_bar_ptr=k_barrier,
                 )
 
-        for i in cutlass.range_constexpr(self.iterations_qk_rope):
-            for k in cutlass.range_constexpr(page_per_tile):
-                cute.copy(
-                    qk_params.tma_atom_c_rope,
-                    qk_params.tKRgKR[None, i, k_idx[k]],
-                    qk_params.tKCsKC_rope[None, k, 0, k_stage_index],
-                    tma_bar_ptr=k_barrier,
-                )
+        if cutlass.const_expr(not self.is_nvfp4):
+            for i in cutlass.range_constexpr(self.iterations_qk_rope):
+                for k in cutlass.range_constexpr(page_per_tile):
+                    cute.copy(
+                        qk_params.tma_atom_c_rope,
+                        qk_params.tKRgKR[None, i, k_idx[k]],
+                        qk_params.tKCsKC_rope[None, k, 0, k_stage_index],
+                        tma_bar_ptr=k_barrier,
+                    )
 
     @cute.jit
     def run(

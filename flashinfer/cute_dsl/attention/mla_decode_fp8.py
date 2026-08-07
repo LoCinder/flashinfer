@@ -34,20 +34,10 @@ from .config import AttentionFusion
 from .mla_warp_schedule import (
     MLAWarpScheduleFP8,
     MLA_DECODE_FP8_SCHEDULE,
-    MLAWarpScheduleNVFP4,
-    MLA_DECODE_NVFP4_SCHEDULE,
 )
-from .mainloop_spec import (
-    make_mla_fp8_mainloop_spec,
-    make_mla_nvfp4_mainloop_spec,
-)
+from .mainloop_spec import make_mla_fp8_mainloop_spec
 from .collective_builder import build_mla_fp8_launch_params
 from .roles.mla_loader_fp8 import MLAFP8LoaderKRole, MLAFP8LoaderVRole
-from .roles.mla_loader_nvfp4 import (
-    MLANVFP4LoaderQRole,
-    MLANVFP4DequantKRole,
-    MLANVFP4DequantVRole,
-)
 from .roles.mla_mma_fp8 import MLAMmaFP8Role
 from .roles.mla_compute import MLAComputeRole
 from .roles.mla_correction import MLACorrectionRole
@@ -87,18 +77,22 @@ class BlackwellMultiLatentAttentionForwardFP8:
         self,
         config: MLAConfig,
         fusion: AttentionFusion | None = None,
-        schedule: MLAWarpScheduleFP8 | MLAWarpScheduleNVFP4 | None = None,
+        schedule: MLAWarpScheduleFP8 | None = None,
     ):
         self.config = config
         self.fusion = fusion if fusion is not None else AttentionFusion()
         if config.is_nvfp4:
-            if schedule is not None and not isinstance(schedule, MLAWarpScheduleNVFP4):
-                raise TypeError("NVFP4 MLA requires MLAWarpScheduleNVFP4")
-            nvfp4_schedule = (
-                schedule if schedule is not None else MLA_DECODE_NVFP4_SCHEDULE
+            # Raw-E2M1 mixed-MMA ceiling prototype: reuse the dense FP8 TMA
+            # topology and 12-warp schedule.  The packed payload is staged as
+            # Float4E2M1FN and consumed directly by E4M3 x E2M1 QK/PV MMAs;
+            # NVFP4 block/global scales are deliberately ignored.
+            if schedule is not None and not isinstance(schedule, MLAWarpScheduleFP8):
+                raise TypeError("raw-E2M1 MLA requires MLAWarpScheduleFP8")
+            raw_e2m1_schedule = (
+                schedule if schedule is not None else MLA_DECODE_FP8_SCHEDULE
             )
-            self.schedule: MLAWarpScheduleFP8 | MLAWarpScheduleNVFP4 = nvfp4_schedule
-            self.mainloop = make_mla_nvfp4_mainloop_spec(config, nvfp4_schedule)
+            self.schedule: MLAWarpScheduleFP8 = raw_e2m1_schedule
+            self.mainloop = make_mla_fp8_mainloop_spec(config, raw_e2m1_schedule)
         else:
             if schedule is not None and not isinstance(schedule, MLAWarpScheduleFP8):
                 raise TypeError("dense FP8 MLA requires MLAWarpScheduleFP8")
@@ -136,7 +130,9 @@ class BlackwellMultiLatentAttentionForwardFP8:
         self.q_dtype: Type[cutlass.Numeric] = q_latent.element_type
         self.k_storage_dtype: Type[cutlass.Numeric] = c_latent.element_type
         self.k_dtype: Type[cutlass.Numeric] = (
-            self.q_dtype if self.config.is_nvfp4 else self.k_storage_dtype
+            cutlass.Float4E2M1FN
+            if self.config.is_nvfp4
+            else self.k_storage_dtype
         )
         self.v_dtype: Type[cutlass.Numeric] = self.k_dtype
         self.o_dtype: Type[cutlass.Numeric] = o.element_type
@@ -146,17 +142,9 @@ class BlackwellMultiLatentAttentionForwardFP8:
                 raise TypeError("NVFP4 MLA requires an E4M3 query")
             if cutlass.const_expr(self.k_storage_dtype != cutlass.Uint8):
                 raise TypeError("NVFP4 MLA requires byte-packed E2M1 KV data")
-            if cutlass.const_expr(
-                c_latent_sf is None
-                or c_rope_sf is None
-                or kv_scale is None
-                or c_latent_sf.element_type != cutlass.Float8E4M3FN
-                or c_rope_sf.element_type != cutlass.Float8E4M3FN
-                or kv_scale.element_type != cutlass.Float32
-            ):
-                raise TypeError(
-                    "NVFP4 MLA requires E4M3 block scales and an FP32 global scale"
-                )
+            # This prototype intentionally ignores c_*_sf and kv_scale.  It
+            # measures the hardware/schedule ceiling of raw E2M1 operands,
+            # not the numerical semantics of block-scaled NVFP4.
         elif cutlass.const_expr(
             self.q_dtype != self.k_dtype or self.q_dtype != self.v_dtype
         ):
@@ -256,27 +244,19 @@ class BlackwellMultiLatentAttentionForwardFP8:
             else None
         )
 
-        if cutlass.const_expr(self.config.is_nvfp4):
-            nvfp4_schedule = cast(MLAWarpScheduleNVFP4, self.schedule)
-            self.loader_q_role = MLANVFP4LoaderQRole(self.config)
-            self.loader_k_role = MLANVFP4DequantKRole(
-                self.config, nvfp4_schedule.dequant_k_warp_ids
-            )
-            self.loader_v_role = MLANVFP4DequantVRole(
-                self.config,
-                nvfp4_schedule.dequant_v_warp_ids,
-                self.loader_q_role,
-            )
-        else:
-            self.loader_k_role = MLAFP8LoaderKRole(self.config)
-            self.loader_v_role = MLAFP8LoaderVRole(self.config)
+        self.loader_k_role = MLAFP8LoaderKRole(self.config)
+        self.loader_v_role = MLAFP8LoaderVRole(self.config)
         self.mma_role = MLAMmaFP8Role(self.config, self.mainloop)
-        self.mma_role.set_dtypes(self.q_dtype, self.v_dtype)
+        self.mma_role.set_dtypes(self.q_dtype, self.k_dtype, self.v_dtype)
         self.compute_role = MLAComputeRole(self.config, fusion=self.fusion)
         self.compute_role.set_dtypes(self.q_dtype)
         self.compute_role.set_barriers(self.softmax_exchange_sync_bar)
         self.correction_role = MLACorrectionRole(
-            self.config, fusion=self.fusion, v_dtype=self.v_dtype, o_dtype=self.o_dtype
+            self.config,
+            fusion=self.fusion,
+            p_dtype=self.q_dtype,
+            v_dtype=self.v_dtype,
+            o_dtype=self.o_dtype,
         )
         self.correction_role.set_barriers(self.epilogue_exchange_sync_bar)
 
@@ -451,10 +431,9 @@ class BlackwellMultiLatentAttentionForwardFP8:
         if warp_idx == self.schedule.mma_warp_id:
             cpasync.prefetch_descriptor(tma_atom_q_latent)
             cpasync.prefetch_descriptor(tma_atom_q_rope)
-            if cutlass.const_expr(not self.config.is_nvfp4):
-                cpasync.prefetch_descriptor(tma_atom_c_latent)
-                cpasync.prefetch_descriptor(tma_atom_c_rope)
-                cpasync.prefetch_descriptor(tma_atom_c_latent_transpose)
+            cpasync.prefetch_descriptor(tma_atom_c_latent)
+            cpasync.prefetch_descriptor(tma_atom_c_rope)
+            cpasync.prefetch_descriptor(tma_atom_c_latent_transpose)
 
         smem = utils.SmemAllocator()
         storage = smem.allocate(SharedStorage)
@@ -545,132 +524,57 @@ class BlackwellMultiLatentAttentionForwardFP8:
                 _setmaxregister_decrease(self.schedule.other_reg_num)
 
         # /////////////////////////////////////////////////////////////////////
-        #  Dense FP8 loaders, or NVFP4 Q/dequant warp groups
+        #  Dense-TMA loader topology.  In the raw-E2M1 prototype the same
+        #  loader roles move sub-byte Float4 payloads directly into SMEM.
         # /////////////////////////////////////////////////////////////////////
-        if cutlass.const_expr(self.config.is_nvfp4):
-            nvfp4_schedule = cast(MLAWarpScheduleNVFP4, self.schedule)
-            if (
-                warp_idx >= nvfp4_schedule.dequant_k_warp_ids[0]
-                and warp_idx <= nvfp4_schedule.dequant_k_warp_ids[-1]
-            ):
-                _setmaxregister_decrease(self.schedule.other_reg_num)
-                k_params = SimpleNamespace(
-                    mCL=mCL,
-                    mKR=mKR,
-                    mCLSF=mCLSF,
-                    mKRSF=mKRSF,
-                    sKC=sKC,
-                    sKC_rope=sKC_rope,
-                )
-                self.loader_k_role.run(
-                    k_params,
-                    mPT,
-                    mKVScale,
-                    split_kv,
-                    cache_seqs,
-                    block_split_kvs,
-                    load_k_prod,
-                    tile_sched_params,
-                )
+        fp8_schedule = cast(MLAWarpScheduleFP8, self.schedule)
+        if warp_idx == fp8_schedule.load_tma_k_warp_id:
+            _setmaxregister_decrease(self.schedule.other_reg_num)
+            tma_common_params = SimpleNamespace(mPT=mPT)
+            tma_qk_params = SimpleNamespace(
+                tiled_mma_qk=tiled_mma_qk,
+                tma_atom_q_latent=tma_atom_q_latent,
+                tma_atom_q_rope=tma_atom_q_rope,
+                tma_atom_c_latent=tma_atom_c_latent,
+                tma_atom_c_rope=tma_atom_c_rope,
+                mQL=mQL,
+                mQR=mQR,
+                mCL=mCL,
+                mKR=mKR,
+                sQ=sQ,
+                sQ_rope=sQ_rope,
+                sKC=sKC_for_tma,
+                sKC_rope=sKC_rope_for_tma,
+            )
+            self.loader_k_role.run(
+                tma_common_params,
+                tma_qk_params,
+                split_kv,
+                cache_seqs,
+                block_split_kvs,
+                load_q_prod,
+                load_k_prod,
+                tile_sched_params,
+            )
 
-            if warp_idx == nvfp4_schedule.load_tma_q_warp_id:
-                _setmaxregister_decrease(self.schedule.other_reg_num)
-                q_params = SimpleNamespace(
-                    tiled_mma_qk=tiled_mma_qk,
-                    tma_atom_q_latent=tma_atom_q_latent,
-                    tma_atom_q_rope=tma_atom_q_rope,
-                    mQL=mQL,
-                    mQR=mQR,
-                    sQ=sQ,
-                    sQ_rope=sQ_rope,
-                )
-                v_params = SimpleNamespace(
-                    mCL=mCL,
-                    mCLSF=mCLSF,
-                    sVC=sVC,
-                )
-                self.loader_v_role.run_with_q(
-                    v_params,
-                    q_params,
-                    mPT,
-                    mKVScale,
-                    split_kv,
-                    cache_seqs,
-                    block_split_kvs,
-                    load_q_prod,
-                    load_v_prod,
-                    tile_sched_params,
-                )
-
-            if (
-                warp_idx >= nvfp4_schedule.dequant_v_warp_ids[1]
-                and warp_idx <= nvfp4_schedule.dequant_v_warp_ids[-1]
-            ):
-                _setmaxregister_decrease(self.schedule.other_reg_num)
-                v_params = SimpleNamespace(
-                    mCL=mCL,
-                    mCLSF=mCLSF,
-                    sVC=sVC,
-                )
-                self.loader_v_role.run(
-                    v_params,
-                    mPT,
-                    mKVScale,
-                    split_kv,
-                    cache_seqs,
-                    block_split_kvs,
-                    load_v_prod,
-                    tile_sched_params,
-                )
-        else:
-            fp8_schedule = cast(MLAWarpScheduleFP8, self.schedule)
-            if warp_idx == fp8_schedule.load_tma_k_warp_id:
-                _setmaxregister_decrease(self.schedule.other_reg_num)
-                tma_common_params = SimpleNamespace(mPT=mPT)
-                tma_qk_params = SimpleNamespace(
-                    tiled_mma_qk=tiled_mma_qk,
-                    tma_atom_q_latent=tma_atom_q_latent,
-                    tma_atom_q_rope=tma_atom_q_rope,
-                    tma_atom_c_latent=tma_atom_c_latent,
-                    tma_atom_c_rope=tma_atom_c_rope,
-                    mQL=mQL,
-                    mQR=mQR,
-                    mCL=mCL,
-                    mKR=mKR,
-                    sQ=sQ,
-                    sQ_rope=sQ_rope,
-                    sKC=sKC_for_tma,
-                    sKC_rope=sKC_rope_for_tma,
-                )
-                self.loader_k_role.run(
-                    tma_common_params,
-                    tma_qk_params,
-                    split_kv,
-                    cache_seqs,
-                    block_split_kvs,
-                    load_q_prod,
-                    load_k_prod,
-                    tile_sched_params,
-                )
-
-            if warp_idx == fp8_schedule.load_tma_v_warp_id:
-                _setmaxregister_decrease(self.schedule.other_reg_num)
-                tma_common_params = SimpleNamespace(mPT=mPT)
-                tma_v_params = SimpleNamespace(
-                    tiled_mma_pv=tiled_mma_pv,
-                    tma_atom_c_latent_transpose=tma_atom_c_latent_transpose,
-                    mCLT=mCLT,
-                    sVC=sVC_for_tma,
-                )
-                self.loader_v_role.run(
-                    tma_common_params,
-                    tma_v_params,
-                    split_kv,
-                    cache_seqs,
-                    block_split_kvs,
-                    load_v_prod,
-                    tile_sched_params,
-                )
+        if warp_idx == fp8_schedule.load_tma_v_warp_id:
+            _setmaxregister_decrease(self.schedule.other_reg_num)
+            tma_common_params = SimpleNamespace(mPT=mPT)
+            tma_v_params = SimpleNamespace(
+                tiled_mma_pv=tiled_mma_pv,
+                tma_atom_c_latent_transpose=tma_atom_c_latent_transpose,
+                mCLT=mCLT,
+                sVC=sVC_for_tma,
+            )
+            self.loader_v_role.run(
+                tma_common_params,
+                tma_v_params,
+                split_kv,
+                cache_seqs,
+                block_split_kvs,
+                load_v_prod,
+                tile_sched_params,
+            )
 
         # /////////////////////////////////////////////////////////////////////
         #  MMA warp
@@ -721,6 +625,7 @@ class BlackwellMultiLatentAttentionForwardFP8:
             # .set(ACCUMULATE) mutations on the same tiled_mma_qk variable.
             compute_tiled_mma_qk = sm100_utils.make_trivial_tiled_mma(
                 self.q_dtype,
+                self.k_dtype,
                 cute.nvgpu.OperandMajorMode.K,
                 cute.nvgpu.OperandMajorMode.K,
                 self.config.acc_dtype,

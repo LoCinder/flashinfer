@@ -1,12 +1,14 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Benchmark in-kernel NVFP4 KV expansion against dense FP8 MLA decode.
+"""Benchmark the raw-E2M1 mixed-MMA ceiling against dense FP8 MLA decode.
 
-Both modes consume exactly the same quantized values. The ``fp8`` mode
-materializes the NVFP4-dequantized cache as E4M3 before launching MLA, while
-``nvfp4-kv`` keeps the only persistent KV payload packed and expands it into
-the original FP8 MMA operands inside the kernel.
+The ``fp8`` mode materializes the block-scaled NVFP4 input as E4M3.  The
+experimental ``nvfp4-kv`` mode instead treats the payload as unscaled E2M1,
+ignores all scale tensors, and feeds latent K/V directly to F8F6F4 MMA.  Its
+64-d RoPE K load is also omitted because the 2-SM K-major F4 path requires
+K to be a multiple of 128.  Consequently its output has no numerical meaning;
+the benchmark is only valid with ``--skip-correctness``.
 """
 
 import argparse
@@ -131,6 +133,7 @@ def benchmark_case(
     seq_len: int,
     page_size: int,
     cold_l2_cache: bool,
+    check_correctness: bool,
 ):
     torch.manual_seed(42)
     query, kv_packed, kv_sf, kv_scale, kv_fp8, block_tables, seq_lens = make_inputs(
@@ -154,10 +157,11 @@ def benchmark_case(
         kv_sf,
         kv_scale,
     )
-    # The short-sequence NVFP4 specialization uses a 64-token QK tile.
-    # Its different softmax reduction order is not bitwise-identical to the
-    # 128-token FP8 path; both paths are independently FP32-reference checked.
-    torch.testing.assert_close(nvfp4_out, fp8_out, atol=1.25e-3, rtol=0)
+    if check_correctness:
+        raise ValueError(
+            "raw-E2M1 ceiling output is intentionally invalid; "
+            "pass --skip-correctness"
+        )
 
     def measure(run, args):
         samples = bench_gpu_time(
@@ -239,6 +243,11 @@ def main():
         choices=["fp8", "nvfp4-kv"],
         help="Run only the first case once inside a CUDA profiler API range.",
     )
+    parser.add_argument(
+        "--skip-correctness",
+        action="store_true",
+        help="Performance-ceiling mode for raw E2M1 mixed MMA.",
+    )
     args = parser.parse_args()
     if args.profile_mode is not None:
         profile_case(
@@ -255,6 +264,7 @@ def main():
                 seq_len,
                 args.page_size,
                 not args.warm_l2,
+                not args.skip_correctness,
             )
 
 

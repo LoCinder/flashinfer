@@ -64,12 +64,14 @@ class MLAMmaFP8Role:
         self.is_var_split_kv = config.is_var_split_kv
         self.use_2cta_instrs = config.use_2cta_instrs
         self.acc_dtype = config.acc_dtype
-        # self.q_dtype and self.v_dtype are populated by set_dtypes() — the
-        # operand element types are only known at __call__ time on the kernel.
+        # Operand element types are populated by set_dtypes() — they are only
+        # known at __call__ time on the kernel.  K/V may be raw E2M1 while
+        # Q/P remain E4M3 in the mixed-MMA ceiling prototype.
 
     def set_dtypes(
         self,
         q_dtype: Type[cutlass.Numeric],
+        k_dtype: Type[cutlass.Numeric],
         v_dtype: Type[cutlass.Numeric],
     ) -> None:
         """Set tensor element types discovered at call time.
@@ -78,6 +80,7 @@ class MLAMmaFP8Role:
         instances via ``make_trivial_tiled_mma``.
         """
         self.q_dtype: Type[cutlass.Numeric] = q_dtype
+        self.k_dtype: Type[cutlass.Numeric] = k_dtype
         self.v_dtype: Type[cutlass.Numeric] = v_dtype
 
     @cute.jit
@@ -91,6 +94,32 @@ class MLAMmaFP8Role:
         )
         return sm100_utils.make_trivial_tiled_mma(
             self.q_dtype,
+            self.k_dtype,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+            self.acc_dtype,
+            cta_group,
+            self.mma_qk_tiler[:2],
+        )
+
+    @cute.jit
+    def _make_local_qk_rope_mma(self) -> cute.TiledMma:
+        """QK-RoPE MMA used by the raw-E2M1 ceiling prototype.
+
+        Blackwell's 2-SM unpacked-F4 B operand requires a K-major tile whose
+        K extent is a multiple of 128, while MLA's RoPE extent is 64.  For the
+        first executable ceiling probe we therefore preserve the FP8 RoPE MMA
+        issue slot but do not populate its K operand.  This intentionally
+        produces undefined values; it isolates the native mixed-MMA ceiling
+        for the 512-d latent QK path and all of PV without adding a conversion
+        warp.
+        """
+        cta_group = (
+            tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
+        )
+        return sm100_utils.make_trivial_tiled_mma(
+            self.q_dtype,
+            self.q_dtype if self.k_dtype == cutlass.Float4E2M1FN else self.k_dtype,
             cute.nvgpu.OperandMajorMode.K,
             cute.nvgpu.OperandMajorMode.K,
             self.acc_dtype,
@@ -105,6 +134,7 @@ class MLAMmaFP8Role:
             tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
         )
         return sm100_utils.make_trivial_tiled_mma(
+            self.q_dtype,
             self.v_dtype,
             cute.nvgpu.OperandMajorMode.K,
             cute.nvgpu.OperandMajorMode.MN,
@@ -182,7 +212,7 @@ class MLAMmaFP8Role:
         accumulate: bool,
     ):
         """Compute one QK-rope stage using separate tSrKC_rope fragments."""
-        local_mma = self._make_local_qk_mma()
+        local_mma = self._make_local_qk_rope_mma()
         tStS = qk_params.tStS_staged[None, None, None, s_stage_index]
         for k_block in cutlass.range_constexpr(self.rope_dim // local_mma.shape_mnk[2]):
             local_mma.set(tcgen05.Field.ACCUMULATE, k_block != 0 or accumulate)

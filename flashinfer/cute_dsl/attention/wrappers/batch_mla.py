@@ -55,6 +55,11 @@ def _select_mma_qk_tile_n(
     max_seq_len: int,
 ) -> int:
     """Select the lower-overhead QK tile for measured small-batch regimes."""
+    # The paged unpack-TMA prototype currently has a 128-token CTA-map
+    # contract.  The pre-existing NVFP4 dequant kernel's N=64 specialization
+    # uses a different loader layout and is not reusable here.
+    if use_nvfp4:
+        return _DEFAULT_MMA_QK_TILE_N
     short_seq_limit = (
         _NVFP4_SHORT_MAX_SEQ_LEN if B <= 2 else _NVFP4_SHORT_MAX_SEQ_LEN // 2
     )
@@ -298,6 +303,8 @@ def _make_mla_config(
         acc_dtype=cutlass.Float32,
         lse_dtype=cutlass.Float32,
         mma_qk_tiler_mn=(128, mma_qk_tile_n),
+        # For a 2-SM F8F6F4 B operand in MN-major layout, the full N tile must
+        # be a multiple of 256.  Keep the dense FP8 kernel's N=256 PV tile.
         mma_pv_tiler_mn=(128, 256),
         max_active_clusters=get_max_active_clusters(
             cluster_shape_mnk[0] * cluster_shape_mnk[1]
@@ -311,7 +318,9 @@ def _make_mla_config(
         is_fp8=is_fp8,
         is_nvfp4=use_nvfp4,
         mma_o_stage=2 if is_fp8 else 1,
-        load_k_stage=2 if use_nvfp4 else 3,
+        # Raw-E2M1 mixed-MMA ceiling prototype reuses the dense TMA loader;
+        # keep its K pipeline depth for an apples-to-apples schedule.
+        load_k_stage=3,
         load_v_stage=2,
     )
 
