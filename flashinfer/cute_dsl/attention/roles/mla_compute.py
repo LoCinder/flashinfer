@@ -66,7 +66,9 @@ class MLAComputeRole:
         self.tmem_o_offset = config.tmem_o_offset
         self.correction_factor_offset = config.correction_factor_offset
         self.is_var_split_kv = config.is_var_split_kv
-        self.use_token_scale = config.is_nvfp4
+        # Raw-E2M1 performance-ceiling mode: scale tensors stay in the public
+        # ABI, but the kernel deliberately performs no scale load or multiply.
+        self.use_token_scale = False
         self.page_size = config.page_size
 
         self.variant = fusion.variant

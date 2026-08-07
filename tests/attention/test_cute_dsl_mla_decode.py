@@ -755,7 +755,7 @@ def test_cute_dsl_mla_decode_fp8(
 @pytest.mark.parametrize("page_size", [32, 64, 128])
 @pytest.mark.parametrize("is_var_seq", [False, True])
 def test_cute_dsl_mla_decode_nvfp4_kv(batch_size, seq_len_k, page_size, is_var_seq):
-    """Test per-token-scale raw E2M1 KV, including the 64-d RoPE term."""
+    """Test scale-free raw E2M1 KV, including the 64-d FP8 RoPE term."""
     skip_if_unsupported()
 
     from flashinfer.cute_dsl.attention import cute_dsl_mla_decode
@@ -795,17 +795,19 @@ def test_cute_dsl_mla_decode_nvfp4_kv(batch_size, seq_len_k, page_size, is_var_s
     )
 
     kv_pages = kv_source.view(total_pages, page_size, logical_dim).float()
-    # Exercise a non-unit global multiplier. The stored E4M3 value is the
-    # per-token scale divided by this global multiplier.
+    normalizer = (kv_pages.abs().amax(dim=-1) / 6.0).clamp(max=448.0)
+    safe_normalizer = torch.where(normalizer == 0, 1.0, normalizer)
+    normalized = kv_pages / safe_normalizer[..., None]
+    # Compatibility placeholders for the inherited experimental ABI. The
+    # scale-free kernel must produce identical output for any placeholder
+    # value because it compiles out all scale loads and multiplies.
     kv_scale = torch.tensor([0.5], dtype=torch.float32, device=device)
-    kv_sf = (
-        (kv_pages.abs().amax(dim=-1) / (6.0 * kv_scale.item()))
-        .clamp(max=448.0)
-        .to(torch.float8_e4m3fn)
+    kv_sf = torch.full(
+        kv_pages.shape[:2],
+        3.0,
+        dtype=torch.float8_e4m3fn,
+        device=device,
     )
-    combined_scale = kv_sf.float() * kv_scale
-    safe_scale = torch.where(combined_scale == 0, 1.0, combined_scale)
-    normalized = kv_pages / safe_scale[..., None]
 
     thresholds = torch.tensor(
         [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0],
@@ -828,16 +830,12 @@ def test_cute_dsl_mla_decode_nvfp4_kv(batch_size, seq_len_k, page_size, is_var_s
     kv_packed = torch.cat(
         [latent_packed, rope_raw.view(torch.uint8)], dim=-1
     ).contiguous()
-    kv_dequant = torch.cat(
-        [
-            latent_raw * combined_scale[..., None],
-            rope_raw.float() * combined_scale[..., None],
-        ],
-        dim=-1,
-    )
+    kv_dequant = torch.cat([latent_raw, rope_raw.float()], dim=-1)
     kv_dequant_fp8 = kv_dequant.to(torch.float8_e4m3fn)
 
-    # 256 B latent + 64 B RoPE + one scale byte per 576-value token.
+    # 256 B latent + 64 B RoPE. The current prototype ABI additionally keeps
+    # one ignored compatibility byte per token until the experimental API is
+    # split from the per-token-scale branch.
     logical_fp8_bytes = total_pages * page_size * logical_dim
     expected_bytes = total_pages * page_size * (latent_dim // 2 + rope_dim + 1)
     assert kv_packed.nbytes + kv_sf.nbytes == expected_bytes
@@ -893,11 +891,8 @@ def test_cute_dsl_mla_decode_nvfp4_kv(batch_size, seq_len_k, page_size, is_var_s
     torch.testing.assert_close(
         out_nvfp4.to(torch.float32),
         out_fp8.to(torch.float32),
-        # The candidate casts P*scale to E4M3 before mixed PV, whereas the
-        # dense comparison casts dequantized V to E4M3. Their rounding points
-        # differ even though both implement the same quantized K/V values.
-        atol=0.1,
-        rtol=0.05,
+        atol=1.5e-3,
+        rtol=0,
     )
 
     if batch_size == 4 and seq_len_k == 128 and page_size == 64 and is_var_seq:
@@ -920,8 +915,8 @@ def test_cute_dsl_mla_decode_nvfp4_kv(batch_size, seq_len_k, page_size, is_var_s
             torch.testing.assert_close(
                 candidate.to(torch.float32),
                 ref_out,
-                atol=0.1,
-                rtol=0.05,
+                atol=1.5e-3,
+                rtol=0,
             )
 
     if not is_var_seq and page_size == 64 and seq_len_k == 128 and batch_size == 1:

@@ -1,11 +1,11 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Benchmark per-token-scale raw-E2M1 KV against dense FP8 MLA decode.
+"""Benchmark the scale-free raw-E2M1 ceiling against dense FP8 MLA decode.
 
-Latent K/V is packed E2M1. K-RoPE is normalized by the same per-token scale
-and stored as E4M3, preserving the original 64-d RoPE MMA. The kernel restores
-the scale on QK scores and absorbs it into P before raw-E2M1 PV.
+Latent K/V is packed E2M1 and K-RoPE is stored as E4M3, preserving the
+original legal 64-d RoPE MMA. Scale tensors are ABI-only placeholders: the
+kernel neither loads nor applies them. This isolates the mixed-MMA ceiling.
 """
 
 import argparse
@@ -67,23 +67,20 @@ def make_inputs(batch_size: int, seq_len: int, page_size: int):
         * 0.1
     )
     kv_pages = kv_source.view(total_pages, page_size, LOGICAL_DIM).float()
+    normalizer = (kv_pages.abs().amax(dim=-1) / 6.0).clamp(max=448.0)
+    safe_normalizer = torch.where(normalizer == 0, 1.0, normalizer)
+    normalized = kv_pages / safe_normalizer[..., None]
+    # The inherited prototype ABI still accepts scale tensors.  Use explicit
+    # one-valued placeholders so the benchmark cannot accidentally depend on
+    # the normalization factors used only to generate representative raw data.
     kv_scale = torch.ones(1, dtype=torch.float32, device="cuda")
-    token_sf = (
-        (kv_pages.abs().amax(dim=-1) / 6.0).clamp(max=448.0).to(torch.float8_e4m3fn)
-    )
-    token_scale_f32 = token_sf.float() * kv_scale
-    safe_scale = torch.where(token_scale_f32 == 0, 1.0, token_scale_f32)
-    normalized = kv_pages / safe_scale[..., None]
+    token_sf = torch.ones_like(normalizer, dtype=torch.float8_e4m3fn)
     latent_packed, latent_raw = _pack_e2m1(normalized[..., :LATENT_DIM])
     rope_raw = normalized[..., LATENT_DIM:].to(torch.float8_e4m3fn)
     kv_mixed = torch.cat([latent_packed, rope_raw.view(torch.uint8)], dim=-1)
-    kv_dequant = torch.cat(
-        [
-            latent_raw * token_scale_f32[..., None],
-            rope_raw.float() * token_scale_f32[..., None],
-        ],
-        dim=-1,
-    )
+    # Compare against the same *raw normalized* values materialized as FP8.
+    # No scale is represented in either comparison path.
+    kv_dequant = torch.cat([latent_raw, rope_raw.float()], dim=-1)
     kv_fp8 = kv_dequant.to(torch.float8_e4m3fn)
     block_tables = torch.arange(total_pages, dtype=torch.int32, device="cuda").view(
         batch_size, pages_per_batch

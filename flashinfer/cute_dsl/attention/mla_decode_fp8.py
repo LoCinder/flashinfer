@@ -82,10 +82,9 @@ class BlackwellMultiLatentAttentionForwardFP8:
         self.config = config
         self.fusion = fusion if fusion is not None else AttentionFusion()
         if config.is_nvfp4:
-            # Per-token-scale mixed path: latent K/V uses unpack-TMA plus
-            # E4M3 x E2M1 MMA, while normalized E4M3 RoPE preserves the
-            # original 64-d FP8 MMA. Softmax applies the shared token scale to
-            # QK and absorbs it into P before PV.
+            # Scale-free ceiling path: latent K/V uses unpack-TMA plus
+            # E4M3 x E2M1 MMA, while E4M3 RoPE preserves the original legal
+            # 64-d FP8 MMA. Compatibility scale arguments are not consumed.
             if schedule is not None and not isinstance(schedule, MLAWarpScheduleFP8):
                 raise TypeError("raw-E2M1 MLA requires MLAWarpScheduleFP8")
             raw_e2m1_schedule = (
@@ -145,7 +144,7 @@ class BlackwellMultiLatentAttentionForwardFP8:
             if cutlass.const_expr(
                 c_latent_sf is None or c_latent_sf.element_type != cutlass.Float8E4M3FN
             ):
-                raise TypeError("raw-E2M1 MLA requires one E4M3 scale per token")
+                raise TypeError("raw-E2M1 ceiling ABI requires an E4M3 placeholder")
             if cutlass.const_expr(
                 kv_scale is None or kv_scale.element_type != cutlass.Float32
             ):
