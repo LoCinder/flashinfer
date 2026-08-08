@@ -183,8 +183,8 @@ def _make_mla_fake_tensors(
         stride=(cute.sym_int(), cute.sym_int(), cute.sym_int(), 1),
         assumed_align=16,
     )
-    # The scale-free ceiling path has a mixed byte-addressed cache row: packed
-    # E2M1 latent followed by E4M3 RoPE. Only the latent slice is recast to
+    # The W512 path has a mixed byte-addressed cache row: packed E2M1 latent
+    # followed by independent E4M3 RoPE. Only the latent slice is recast to
     # logical Float4 inside the kernel.
     kv_storage_dtype = cutlass.Uint8 if use_nvfp4 else cutlass_dtype
     latent_shape = kv_lora_rank // 2 if use_nvfp4 else sym_latent
@@ -205,8 +205,8 @@ def _make_mla_fake_tensors(
     if use_nvfp4:
         c_latent_sf_fake = cute.runtime.make_fake_tensor(
             cutlass.Float8E4M3FN,
-            (sym_kv_batch, sym_seq_kv),
-            stride=(cute.sym_int(), 1),
+            (sym_kv_batch, sym_seq_kv, 1),
+            stride=(cute.sym_int(), 1, 1),
             assumed_align=16,
         )
         c_rope_sf_fake = None
@@ -312,9 +312,8 @@ def _make_mla_config(
         is_fp8=is_fp8,
         is_nvfp4=use_nvfp4,
         mma_o_stage=2 if is_fp8 else 1,
-        # Raw-E2M1 mixed-MMA ceiling prototype reuses the dense TMA loader;
-        # keep its K pipeline depth for an apples-to-apples schedule.
-        load_k_stage=3,
+        p_mma_stage=2,
+        load_k_stage=2 if use_nvfp4 else 3,
         load_v_stage=2,
     )
 
@@ -534,8 +533,8 @@ class BatchMLADecodeCuteDSLWrapper:
             None uses standard softmax attention.
         kv_dtype : Optional[torch.dtype]
             KV storage dtype. Defaults to ``q_dtype``. Pass ``torch.uint8`` for
-            the experimental scale-free ceiling cache: packed E2M1 latent
-            followed by E4M3 RoPE. The query must remain E4M3.
+            the experimental W512 cache: packed E2M1 latent followed by E4M3
+            RoPE. The query must remain E4M3.
         """
         self._kv_lora_rank = kv_lora_rank
         self._qk_rope_head_dim = qk_rope_head_dim
@@ -544,14 +543,18 @@ class BatchMLADecodeCuteDSLWrapper:
         self._q_dtype = q_dtype
         self._kv_dtype = q_dtype if kv_dtype is None else kv_dtype
         self._use_nvfp4 = self._kv_dtype == torch.uint8
+        if self._use_nvfp4 and kv_lora_rank != 512:
+            raise ValueError(
+                f"W512 E2M1 currently requires kv_lora_rank=512, got {kv_lora_rank}"
+            )
         if self._use_nvfp4 and q_dtype != torch.float8_e4m3fn:
             raise ValueError(
-                "raw-E2M1 KV is currently supported only with an FP8 E4M3 query"
+                "W512 E2M1 KV is currently supported only with an FP8 E4M3 query"
             )
         if not self._use_nvfp4 and self._kv_dtype != q_dtype:
             raise ValueError(
-                "kv_dtype must match q_dtype unless it is the uint8 raw-E2M1 "
-                f"ceiling format, got q_dtype={q_dtype} and "
+                "kv_dtype must match q_dtype unless it is the uint8 W512 "
+                f"E2M1 format, got q_dtype={q_dtype} and "
                 f"kv_dtype={self._kv_dtype}"
             )
         if out_dtype is not None:
@@ -664,21 +667,15 @@ class BatchMLADecodeCuteDSLWrapper:
         if self._use_nvfp4:
             if kv_cache.dtype != torch.uint8:
                 raise ValueError(
-                    "raw-E2M1 ceiling kv_cache must have dtype "
+                    "W512 E2M1 kv_cache must have dtype "
                     f"torch.uint8, got {kv_cache.dtype}"
                 )
             if kv_cache_sf is None or kv_scale is None:
+                raise ValueError("W512 E2M1 requires kv_cache_sf and kv_scale")
+            if kv_cache_sf.dtype not in {torch.uint8, torch.float8_e4m3fn}:
                 raise ValueError(
-                    "raw-E2M1 ceiling ABI requires kv_cache_sf and kv_scale "
-                    "placeholders"
-                )
-            if kv_cache_sf.dtype not in {
-                torch.uint8,
-                torch.float8_e4m3fn,
-            }:
-                raise ValueError(
-                    "kv_cache_sf must be an E4M3 compatibility placeholder "
-                    f"(uint8 or float8_e4m3fn), got {kv_cache_sf.dtype}"
+                    "kv_cache_sf must contain E4M3 W512 per-token scales, "
+                    f"got {kv_cache_sf.dtype}"
                 )
             if kv_scale.dtype != torch.float32 or kv_scale.numel() != 1:
                 raise ValueError("kv_scale must be a one-element float32 CUDA tensor")
@@ -728,10 +725,9 @@ class BatchMLADecodeCuteDSLWrapper:
         out : Optional[torch.Tensor]
             Pre-allocated output [B, q_len, H, kv_lora_rank].
         kv_cache_sf : Optional[torch.Tensor]
-            Ignored E4M3 compatibility placeholder with shape
-            ``[num_pages, page_size]`` for the experimental ceiling ABI.
+            E4M3 W512 scales with shape ``[num_pages, page_size, 1]``.
         kv_scale : Optional[torch.Tensor]
-            Ignored one-element FP32 compatibility placeholder.
+            One-element FP32 global scale folded into each E4M3 token scale.
 
         Returns
         -------
@@ -774,15 +770,15 @@ class BatchMLADecodeCuteDSLWrapper:
         q_rope_k = q[..., self._kv_lora_rank :]
 
         if self._use_nvfp4:
-            if kv_cache_sf.dim() == 3:
+            if kv_cache_sf.dim() == 4:
                 if kv_cache_sf.shape[1] != 1:
                     raise ValueError(
-                        "Expected kv_cache_sf shape [num_pages, 1, page_size]"
+                        "Expected kv_cache_sf shape [num_pages, 1, page_size, 1]"
                     )
                 kv_cache_sf = kv_cache_sf.squeeze(1)
-            elif kv_cache_sf.dim() != 2:
+            elif kv_cache_sf.dim() != 3:
                 raise ValueError(
-                    f"kv_cache_sf must be 2D or 3D, got ndim={kv_cache_sf.dim()}"
+                    f"kv_cache_sf must be 3D or 4D, got ndim={kv_cache_sf.dim()}"
                 )
 
             expected_storage_dim = self._kv_lora_rank // 2 + self._qk_rope_head_dim
@@ -791,11 +787,11 @@ class BatchMLADecodeCuteDSLWrapper:
                     f"mixed kv_cache.shape[-1]={kv_cache.shape[-1]}, "
                     f"expected {expected_storage_dim}"
                 )
-            if kv_cache_sf.shape != kv_cache.shape[:2]:
+            expected_sf_shape = (*kv_cache.shape[:2], 1)
+            if tuple(kv_cache_sf.shape) != expected_sf_shape:
                 raise ValueError(
-                    "kv_cache_sf placeholder must match the cache tokens, "
-                    f"got {tuple(kv_cache_sf.shape)} and "
-                    f"{tuple(kv_cache.shape[:2])}"
+                    "kv_cache_sf must provide one E4M3 W512 scale per cache token, "
+                    f"expected {expected_sf_shape}, got {tuple(kv_cache_sf.shape)}"
                 )
             if (
                 kv_cache.device != q.device
@@ -806,7 +802,9 @@ class BatchMLADecodeCuteDSLWrapper:
                     "q, kv_cache, kv_cache_sf, and kv_scale must be on one device"
                 )
             if not kv_cache.is_contiguous() or not kv_cache_sf.is_contiguous():
-                raise ValueError("raw-E2M1 kv_cache and kv_cache_sf must be contiguous")
+                raise ValueError(
+                    "W512 E2M1 kv_cache and kv_cache_sf must be contiguous"
+                )
 
             # Pass packed bytes through TVM-FFI.  The kernel recasts the
             # pointer to Float4 and restores the logical last dimension.
@@ -846,7 +844,6 @@ class BatchMLADecodeCuteDSLWrapper:
             max_seq_len,
             mma_qk_tile_n,
         )
-
         # Prepare workspace
         is_workspace_size_zero = workspace_size == 0
         if is_workspace_size_zero:
@@ -969,7 +966,7 @@ def cute_dsl_mla_decode(
         [B, q_len, H, D_qk] where D_qk = kv_lora_rank + qk_rope_head_dim
     kv_cache : torch.Tensor
         Dense KV has shape ``[num_pages, page_size, D_ckv + D_kpe]``.
-        The raw-E2M1 ceiling format has storage dimension
+        The W512 E2M1 format has storage dimension
         ``D_ckv / 2 + D_kpe``: packed latent followed by E4M3 RoPE. Both forms
         also accept a singleton head axis.
     workspace_buffer : torch.Tensor
@@ -1020,10 +1017,10 @@ def cute_dsl_mla_decode(
         cast to float32 internally.  When ``None`` (default), runs standard
         softmax attention.
     kv_cache_sf : Optional[torch.Tensor], default=None
-        Ignored E4M3 placeholder with shape ``[num_pages, page_size]``.
-        Supplying it together with ``kv_scale`` selects the raw-E2M1 path.
+        E4M3 W512 scales with shape ``[num_pages, page_size, 1]``. Supplying it
+        together with ``kv_scale`` selects the W512 E2M1 path.
     kv_scale : Optional[torch.Tensor], default=None
-        Ignored one-element FP32 compatibility placeholder.
+        One-element FP32 global scale.
 
     Returns
     -------
@@ -1036,21 +1033,22 @@ def cute_dsl_mla_decode(
     )
     use_nvfp4 = kv_cache_sf is not None or kv_scale is not None
     if use_nvfp4:
-        if kv_cache_sf is None or kv_scale is None:
+        if kv_lora_rank != 512:
             raise ValueError(
-                "raw-E2M1 ceiling ABI requires kv_cache_sf and kv_scale placeholders"
+                f"W512 E2M1 currently requires kv_lora_rank=512, got {kv_lora_rank}"
             )
+        if kv_cache_sf is None or kv_scale is None:
+            raise ValueError("W512 E2M1 requires kv_cache_sf and kv_scale")
         if query.dtype != torch.float8_e4m3fn:
-            raise ValueError("raw-E2M1 KV currently requires an FP8 E4M3 query")
+            raise ValueError("W512 E2M1 KV currently requires an FP8 E4M3 query")
         if kv_cache.dtype != torch.uint8:
             raise ValueError(
-                "raw-E2M1 ceiling kv_cache must have dtype "
-                f"torch.uint8, got {kv_cache.dtype}"
+                f"W512 E2M1 kv_cache must have dtype torch.uint8, got {kv_cache.dtype}"
             )
         if kv_cache_sf.dtype not in {torch.uint8, torch.float8_e4m3fn}:
             raise ValueError(
-                "kv_cache_sf must contain linear E4M3 bytes "
-                f"(uint8 or float8_e4m3fn), got {kv_cache_sf.dtype}"
+                "kv_cache_sf must contain E4M3 W512 per-token scales, "
+                f"got {kv_cache_sf.dtype}"
             )
         if kv_scale.dtype != torch.float32 or kv_scale.numel() != 1:
             raise ValueError("kv_scale must be a one-element float32 CUDA tensor")
@@ -1087,16 +1085,18 @@ def cute_dsl_mla_decode(
     q_latent_k = query[..., :kv_lora_rank]
     q_rope_k = query[..., kv_lora_rank:]
 
-    # KV cache slices. Latent stays packed E2M1 while RoPE stays E4M3. Both are
-    # consumed directly by MMA; compatibility scale tensors are ignored.
+    # KV cache slices. Latent stays packed E2M1 while RoPE stays independent
+    # E4M3. One E4M3 W512 scale per token is applied in QK/PV compute.
     if use_nvfp4:
-        if kv_cache_sf.dim() == 3:
+        if kv_cache_sf.dim() == 4:
             if kv_cache_sf.shape[1] != 1:
-                raise ValueError("Expected kv_cache_sf shape [num_pages, 1, page_size]")
+                raise ValueError(
+                    "Expected kv_cache_sf shape [num_pages, 1, page_size, 1]"
+                )
             kv_cache_sf = kv_cache_sf.squeeze(1)
-        elif kv_cache_sf.dim() != 2:
+        elif kv_cache_sf.dim() != 3:
             raise ValueError(
-                f"kv_cache_sf must be 2D or 3D, got ndim={kv_cache_sf.dim()}"
+                f"kv_cache_sf must be 3D or 4D, got ndim={kv_cache_sf.dim()}"
             )
 
         expected_storage_dim = kv_lora_rank // 2 + qk_rope_head_dim
@@ -1105,10 +1105,11 @@ def cute_dsl_mla_decode(
                 f"mixed kv_cache.shape[-1]={kv_cache.shape[-1]}, "
                 f"expected {expected_storage_dim}"
             )
-        if kv_cache_sf.shape != kv_cache.shape[:2]:
+        expected_sf_shape = (*kv_cache.shape[:2], 1)
+        if tuple(kv_cache_sf.shape) != expected_sf_shape:
             raise ValueError(
-                "kv_cache_sf placeholder must match the cache tokens, "
-                f"expected {tuple(kv_cache.shape[:2])}, "
+                "kv_cache_sf must provide one E4M3 W512 scale per cache token, "
+                f"expected {expected_sf_shape}, "
                 f"got {tuple(kv_cache_sf.shape)}"
             )
         if kv_cache.device != query.device or kv_cache_sf.device != query.device:
@@ -1116,7 +1117,7 @@ def cute_dsl_mla_decode(
         if kv_scale.device != query.device:
             raise ValueError("kv_scale must be on the same device as query")
         if not kv_cache.is_contiguous() or not kv_cache_sf.is_contiguous():
-            raise ValueError("raw-E2M1 kv_cache and kv_cache_sf must be contiguous")
+            raise ValueError("W512 E2M1 kv_cache and kv_cache_sf must be contiguous")
 
         kv_cache_u8 = kv_cache.view(torch.uint8)
         latent_packed = kv_lora_rank // 2
@@ -1154,7 +1155,6 @@ def cute_dsl_mla_decode(
         max_seq_len,
         mma_qk_tile_n,
     )
-
     # Prepare workspace
     workspace_buffer = _as_cute_dsl_workspace_i8(workspace_buffer)
     if workspace_buffer.numel() < workspace_size:

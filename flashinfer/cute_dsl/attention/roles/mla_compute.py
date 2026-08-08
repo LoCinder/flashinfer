@@ -21,7 +21,7 @@ Extracted from MLADecodeFP16Kernel.compute / softmax / exchange_p_cor_metadata.
 """
 
 import math
-from typing import Optional, Type
+from typing import Type
 
 import cutlass
 import cutlass.cute as cute
@@ -66,9 +66,9 @@ class MLAComputeRole:
         self.tmem_o_offset = config.tmem_o_offset
         self.correction_factor_offset = config.correction_factor_offset
         self.is_var_split_kv = config.is_var_split_kv
-        # Raw-E2M1 performance-ceiling mode: scale tensors stay in the public
-        # ABI, but the kernel deliberately performs no scale load or multiply.
-        self.use_token_scale = False
+        self.use_token_scale = config.is_nvfp4
+        self.stage_token_scale = True
+        self.num_scale_groups = config.num_scale_groups
         self.page_size = config.page_size
 
         self.variant = fusion.variant
@@ -76,7 +76,7 @@ class MLAComputeRole:
         self.has_statistics_update = fusion.variant.has_statistics_update
         self.has_params = fusion.has_params
 
-        self.softmax_reg_num = 192
+        self.softmax_reg_num = 240 if config.is_nvfp4 else 192
         self.softmax_exchange_sync_bar = None
 
     def set_dtypes(self, q_dtype: Type[cutlass.Numeric]) -> None:
@@ -180,20 +180,51 @@ class MLAComputeRole:
     # ------------------------------------------------------------------
 
     @cute.jit
-    def _load_token_scale(
+    def _store_p(
         self,
         softmax_params: SimpleNamespace,
-        batch_idx: cutlass.Int32,
-        kv_idx: cutlass.Int32,
-    ) -> cutlass.Float32:
-        """Load the scale for one logical KV token through the page table."""
-        page_slot = kv_idx // self.page_size
-        token_in_page = kv_idx - page_slot * self.page_size
-        physical_page = softmax_params.mPT[page_slot, batch_idx]
-        return (
-            softmax_params.mTokenSF[token_in_page, physical_page].to(cutlass.Float32)
-            * softmax_params.token_global_scale
+        tTR_rS: cute.Tensor,
+        tmem_tiled_copy,
+        tidx: cutlass.Int32,
+        p_mma_handle,
+    ):
+        """Store one FP8 P operand and publish its P-pipeline item."""
+        sP = softmax_params.sP[None, None, None, (None, p_mma_handle.index)]
+        sP_mk_view = cute.make_tensor(
+            sP.iterator,
+            cute.make_layout(
+                (
+                    (sP.shape[0][0], sP.shape[1]),
+                    (sP.shape[0][1], sP.shape[2], sP.shape[3]),
+                ),
+                stride=(
+                    (sP.stride[0][0], sP.stride[1]),
+                    (sP.stride[0][1], sP.stride[2], sP.stride[3]),
+                ),
+            ),
         )
+        sP_wo_swizzle_iter = cute.recast_ptr(sP.iterator, swizzle_=None)
+        swizzle_bits = (
+            int(math.log2(self.mma_pv_tiler[2] * self.q_dtype.width // 8 // 32)) + 1
+        )
+        swizzle_base = 3 if self.q_dtype.width == 16 else 4
+        sP_swizzle = cute.make_swizzle(swizzle_bits, swizzle_base, 3)
+        sP_mk_view = cute.make_tensor(
+            sP_wo_swizzle_iter,
+            cute.make_composed_layout(sP_swizzle, 0, sP_mk_view.layout),
+        )
+        smem_copy_atom = cute.make_copy_atom(
+            cute.nvgpu.CopyUniversalOp(),
+            self.q_dtype,
+            num_bits_per_copy=128,
+        )
+        smem_tiled_copy = cute.make_tiled_copy_D(smem_copy_atom, tmem_tiled_copy)
+        smem_thr_copy = smem_tiled_copy.get_slice(tidx)
+        rP_copy_view = smem_thr_copy.retile(tTR_rS)
+        sP_copy_view = smem_thr_copy.partition_D(sP_mk_view)
+        cute.copy(smem_tiled_copy, rP_copy_view, sP_copy_view)
+        cute.arch.fence_view_async_shared()
+        p_mma_handle.commit()
 
     @cute.jit
     def softmax(
@@ -202,7 +233,10 @@ class MLAComputeRole:
         softmax_params: SimpleNamespace,
         k_index: cutlass.Int32,
         mma_s_handle,
-        p_mma_handle,
+        mma_s_consumer: PipelineConsumer,
+        scale_handle,
+        first_p_mma_handle,
+        p_mma_producer: PipelineProducer,
         p_cor_handle,
         row_max: cutlass.Float32,
         row_sum: cutlass.Float32,
@@ -237,7 +271,10 @@ class MLAComputeRole:
             cute.append(tStS_shape, self.mma_s_stage)
         )
         tStS_staged = cute.make_tensor(common_params.tmem_ptr, tStS_staged_fake.layout)
-        tStS = tStS_staged[None, None, None, mma_s_handle.index]
+        score_stage_index = (
+            0 if cutlass.const_expr(self.use_token_scale) else mma_s_handle.index
+        )
+        tStS = tStS_staged[None, None, None, score_stage_index]
 
         tAcc = tStS[(None, None), 0, 0]
         cta_qk_tiler = (
@@ -272,15 +309,71 @@ class MLAComputeRole:
             )
 
         tTR_rAcc = cute.make_fragment_like(tTR_tS, self.acc_dtype)
-        tTR_rTokenScale = (
+        tTR_rPartial = (
             cute.make_fragment_like(tTR_tS, self.acc_dtype)
             if cutlass.const_expr(self.use_token_scale)
             else None
         )
-
+        tTR_rTokenScale = (
+            cute.make_rmem_tensor(
+                cute.make_layout((cute.size(tTR_tS),)),
+                self.acc_dtype,
+            )
+            if cutlass.const_expr(self.use_token_scale)
+            else None
+        )
+        if cutlass.const_expr(self.use_token_scale):
+            # Each compute warp owns one contiguous 64-token score slice.
+            # Load that slice with vector LDS instructions; all lanes request
+            # the same addresses, so shared memory broadcasts each vector.
+            assert self.num_scale_groups == 1
+            assert cute.size(tTR_tS) == 2 * self.threads_per_warp
+            token_base = tTR_tS[0][1]
+            sTokenScaleTile = cute.make_tensor(
+                softmax_params.sTokenScale.iterator
+                + token_base * softmax_params.sTokenScale.stride[0]
+                + scale_handle.index * softmax_params.sTokenScale.stride[2],
+                cute.make_layout((cute.size(tTR_tS),)),
+            )
+            cute.autovec_copy(sTokenScaleTile, tTR_rTokenScale)
         row_max_new = row_max
         arch = BaseDSL._get_dsl().get_arch_enum()
-        if cutlass.const_expr(arch >= Arch.sm_100 and arch <= Arch.sm_100f):
+        if cutlass.const_expr(self.use_token_scale):
+            assert self.num_scale_groups == 1
+            latent_handle = mma_s_consumer.wait_and_advance()
+            tLatent = tStS_staged[None, None, None, latent_handle.index][
+                (None, None), 0, 0
+            ]
+            tTR_tLatent = tmem_thr_copy.partition_S(tLatent)
+            cute.copy(tmem_tiled_copy, tTR_tLatent, tTR_rPartial)
+            cute.arch.fence_view_async_tmem_load()
+            latent_handle.release()
+
+            # Load the independent E4M3 RoPE score directly into the result
+            # fragment, then fuse latent * token_scale + rope in one FMA.
+            rope_handle = mma_s_consumer.wait_and_advance()
+            tRope = tStS_staged[None, None, None, rope_handle.index][(None, None), 0, 0]
+            tTR_tRope = tmem_thr_copy.partition_S(tRope)
+            cute.copy(tmem_tiled_copy, tTR_tRope, tTR_rAcc)
+            cute.arch.fence_view_async_tmem_load()
+            rope_handle.release()
+            for i in cutlass.range_constexpr(0, cute.size(tTR_rAcc), 2):
+                token_scale_0 = tTR_rTokenScale[i]
+                token_scale_1 = tTR_rTokenScale[i + 1]
+                tTR_rAcc[i], tTR_rAcc[i + 1] = cute.arch.fma_packed_f32x2(
+                    (tTR_rPartial[i], tTR_rPartial[i + 1]),
+                    (token_scale_0, token_scale_1),
+                    (tTR_rAcc[i], tTR_rAcc[i + 1]),
+                )
+
+            if is_last_tile:
+                for i in cutlass.range_constexpr(cute.size(tTR_rAcc)):
+                    kv_idx = tTR_tS[i][1] + self.mma_qk_tiler[1] * k_index
+                    if not cute.elem_less(kv_idx, common_params.K):
+                        tTR_rAcc[i] = -self.acc_dtype.inf
+            row_max_new = tTR_rAcc.load().reduce(cute.ReductionOp.MAX, row_max_new, 0)
+
+        elif cutlass.const_expr(arch >= Arch.sm_100 and arch <= Arch.sm_100f):
             cute.copy(tmem_tiled_copy, tTR_tAcc, tTR_rAcc)
             for i in cutlass.range_constexpr(cute.size(tTR_rAcc)):
                 if is_last_tile:
@@ -332,33 +425,6 @@ class MLAComputeRole:
                 )
             else:
                 row_max_new = cute.arch.fmax(row_max_new, tTR_rMax[0])
-
-        # The raw latent and normalized RoPE both omit the shared token scale.
-        # Restore it on QK scores before softmax. Keep the same scale fragment
-        # live so it can later be absorbed into P for raw-E2M1 PV.
-        if cutlass.const_expr(self.use_token_scale):
-            row_max_new = row_max
-            for i in cutlass.range_constexpr(cute.size(tTR_rAcc)):
-                kv_idx = tTR_tS[i][1] + self.mma_qk_tiler[1] * k_index
-                tTR_rTokenScale[i] = self.acc_dtype(0.0)
-                if is_last_tile:
-                    if cute.elem_less(kv_idx, common_params.K):
-                        tTR_rTokenScale[i] = self._load_token_scale(
-                            softmax_params,
-                            common_params.batch_idx,
-                            kv_idx,
-                        )
-                        tTR_rAcc[i] = tTR_rAcc[i] * tTR_rTokenScale[i]
-                    else:
-                        tTR_rAcc[i] = -self.acc_dtype.inf
-                else:
-                    tTR_rTokenScale[i] = self._load_token_scale(
-                        softmax_params,
-                        common_params.batch_idx,
-                        kv_idx,
-                    )
-                    tTR_rAcc[i] = tTR_rAcc[i] * tTR_rTokenScale[i]
-            row_max_new = tTR_rAcc.load().reduce(cute.ReductionOp.MAX, row_max_new, 0)
 
         # Per-element score modification (e.g. ALiBi bias, soft-capping).
         # Applied after masking, before row_max finalization.  When active,
@@ -428,55 +494,6 @@ class MLAComputeRole:
             tTR_rAcc[i] = tTR_rAcc[i] * fma_b + fma_c
             tTR_rAcc[i] = cute.math.exp2(tTR_rAcc[i], fastmath=True)
 
-        tTR_rS = cute.make_fragment_like(tTR_tS, self.q_dtype)
-        if cutlass.const_expr(self.use_token_scale):
-            tTR_rPScaled = cute.make_fragment_like(tTR_tS, self.acc_dtype)
-            for i in cutlass.range_constexpr(cute.size(tTR_rAcc)):
-                tTR_rPScaled[i] = tTR_rAcc[i] * tTR_rTokenScale[i]
-            tTR_rS.store(tTR_rPScaled.load().to(self.q_dtype))
-        else:
-            tTR_rS.store(tTR_rAcc.load().to(self.q_dtype))
-
-        # store P to SMEM
-        sP = softmax_params.sP[None, None, None, (None, p_mma_handle.index)]
-        sP_mk_view = cute.make_tensor(
-            sP.iterator,
-            cute.make_layout(
-                (
-                    (sP.shape[0][0], sP.shape[1]),
-                    (sP.shape[0][1], sP.shape[2], sP.shape[3]),
-                ),
-                stride=(
-                    (sP.stride[0][0], sP.stride[1]),
-                    (sP.stride[0][1], sP.stride[2], sP.stride[3]),
-                ),
-            ),
-        )
-        sP_wo_swizzle_iter = cute.recast_ptr(sP.iterator, swizzle_=None)
-        swizzle_bits = (
-            int(math.log2(self.mma_pv_tiler[2] * self.q_dtype.width // 8 // 32)) + 1
-        )
-        swizzle_base = 3 if self.q_dtype.width == 16 else 4
-        sP_swizzle = cute.make_swizzle(swizzle_bits, swizzle_base, 3)
-        sP_mk_view = cute.make_tensor(
-            sP_wo_swizzle_iter,
-            cute.make_composed_layout(sP_swizzle, 0, sP_mk_view.layout),
-        )
-        universal_copy_bits = 128
-        smem_copy_atom = cute.make_copy_atom(
-            cute.nvgpu.CopyUniversalOp(),
-            self.q_dtype,
-            num_bits_per_copy=universal_copy_bits,
-        )
-        smem_tiled_copy = cute.make_tiled_copy_D(smem_copy_atom, tmem_tiled_copy)
-        smem_thr_copy = smem_tiled_copy.get_slice(tidx)
-        rP_copy_view = smem_thr_copy.retile(tTR_rS)
-        sP_copy_view = smem_thr_copy.partition_D(sP_mk_view)
-        cute.copy(smem_tiled_copy, rP_copy_view, sP_copy_view)
-
-        cute.arch.fence_view_async_shared()
-        p_mma_handle.commit()
-
         # row_sum accumulation using packed f32x2 to reduce instruction count
         row_sum = row_sum * correction_factor
         row_sum_vec = (0.0, 0.0)
@@ -486,6 +503,35 @@ class MLAComputeRole:
             )
         row_sum = row_sum_vec[0] + row_sum_vec[1] + row_sum
 
+        tTR_rS = cute.make_fragment_like(tTR_tS, self.q_dtype)
+        if cutlass.const_expr(self.use_token_scale):
+            assert self.num_scale_groups == 1
+            for i in cutlass.range_constexpr(0, cute.size(tTR_rAcc), 2):
+                token_scale_0 = tTR_rTokenScale[i]
+                token_scale_1 = tTR_rTokenScale[i + 1]
+                tTR_rPartial[i], tTR_rPartial[i + 1] = cute.arch.mul_packed_f32x2(
+                    (tTR_rAcc[i], tTR_rAcc[i + 1]),
+                    (token_scale_0, token_scale_1),
+                )
+            tTR_rS.store(tTR_rPartial.load().to(self.q_dtype))
+            self._store_p(
+                softmax_params,
+                tTR_rS,
+                tmem_tiled_copy,
+                tidx,
+                first_p_mma_handle,
+            )
+            scale_handle.release()
+
+        else:
+            tTR_rS.store(tTR_rAcc.load().to(self.q_dtype))
+            self._store_p(
+                softmax_params,
+                tTR_rS,
+                tmem_tiled_copy,
+                tidx,
+                first_p_mma_handle,
+            )
         # split kv case: exchange metadata on last tile
         if cutlass.const_expr(is_local_last_tile):
             row_max_new = self.exchange_p_cor_metadata(
@@ -500,8 +546,9 @@ class MLAComputeRole:
                 p_cor_handle,
             )
 
-        cute.arch.fence_view_async_tmem_load()
-        mma_s_handle.release()
+        if cutlass.const_expr(not self.use_token_scale):
+            cute.arch.fence_view_async_tmem_load()
+            mma_s_handle.release()
 
         return (
             row_max_new,
@@ -526,15 +573,14 @@ class MLAComputeRole:
         tile_sched_params: MLAStaticTileSchedulerParams,
         tmem_ptr: cute.Pointer,
         mma_s_consumer: PipelineConsumer,
+        load_scale_consumer: PipelineConsumer,
         p_mma_producer: PipelineProducer,
         p_cor_producer: PipelineProducer,
         softmax_smem_exchange: cute.Tensor,
         mAccO: cute.Tensor,
         mO: cute.Tensor,
         mCL: cute.Tensor,
-        mTokenSF: Optional[cute.Tensor],
-        mPT: cute.Tensor,
-        token_global_scale: cutlass.Float32,
+        sTokenScale: cute.Tensor,
         K: cutlass.Int32,
         L: cutlass.Int32,
         tiled_mma_qk: cute.TiledMma,
@@ -589,9 +635,7 @@ class MLAComputeRole:
                     tiled_mma_qk=tiled_mma_qk,
                     sP=sP,
                     softmax_scale_log2=softmax_scale_log2,
-                    mTokenSF=mTokenSF,
-                    mPT=mPT,
-                    token_global_scale=token_global_scale,
+                    sTokenScale=sTokenScale,
                 )
                 k_tile_total = cute.ceil_div(
                     compute_common_params.K, self.mma_qk_tiler[1]
@@ -604,8 +648,17 @@ class MLAComputeRole:
 
                 # unmasked tiles
                 while k_tile_count > 1:
-                    p_mma_handle = p_mma_producer.acquire_and_advance()
-                    mma_s_handle = mma_s_consumer.wait_and_advance()
+                    first_p_mma_handle = p_mma_producer.acquire_and_advance()
+                    mma_s_handle = (
+                        None
+                        if cutlass.const_expr(self.use_token_scale)
+                        else mma_s_consumer.wait_and_advance()
+                    )
+                    scale_handle = (
+                        load_scale_consumer.wait_and_advance()
+                        if cutlass.const_expr(self.use_token_scale)
+                        else None
+                    )
 
                     (
                         row_max,
@@ -616,7 +669,10 @@ class MLAComputeRole:
                         compute_softmax_params,
                         k_index,
                         mma_s_handle,
-                        p_mma_handle,
+                        mma_s_consumer,
+                        scale_handle,
+                        first_p_mma_handle,
+                        p_mma_producer,
                         p_cor_handle,
                         row_max,
                         row_sum,
@@ -632,8 +688,17 @@ class MLAComputeRole:
                     k_tile_count = k_tile_count - 1
 
                 # last tile (masked)
-                p_mma_handle = p_mma_producer.acquire_and_advance()
-                mma_s_handle = mma_s_consumer.wait_and_advance()
+                first_p_mma_handle = p_mma_producer.acquire_and_advance()
+                mma_s_handle = (
+                    None
+                    if cutlass.const_expr(self.use_token_scale)
+                    else mma_s_consumer.wait_and_advance()
+                )
+                scale_handle = (
+                    load_scale_consumer.wait_and_advance()
+                    if cutlass.const_expr(self.use_token_scale)
+                    else None
+                )
 
                 if cutlass.const_expr(mAccO is not None):
                     (
@@ -645,7 +710,10 @@ class MLAComputeRole:
                         compute_softmax_params,
                         k_index,
                         mma_s_handle,
-                        p_mma_handle,
+                        mma_s_consumer,
+                        scale_handle,
+                        first_p_mma_handle,
+                        p_mma_producer,
                         p_cor_handle,
                         row_max,
                         row_sum,
@@ -664,7 +732,10 @@ class MLAComputeRole:
                         compute_softmax_params,
                         k_index,
                         mma_s_handle,
-                        p_mma_handle,
+                        mma_s_consumer,
+                        scale_handle,
+                        first_p_mma_handle,
+                        p_mma_producer,
                         p_cor_handle,
                         row_max,
                         row_sum,

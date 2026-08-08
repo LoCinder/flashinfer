@@ -911,6 +911,12 @@ def build_mla_fp8_launch_params(
     align = mainloop.buffer_align_bytes
     threads_per_warp = schedule.threads_per_warp
     num_compute_warps = config.num_compute_warps
+    token_scale_stages = config.mma_s_stage if config.is_nvfp4 else 1
+    token_scale_elements = (
+        config.mma_qk_tiler[1] * config.num_scale_groups * token_scale_stages
+        if config.is_nvfp4
+        else 1
+    )
 
     @cute.struct
     class FP8SplitKVKernelSharedStorage:
@@ -921,6 +927,9 @@ def build_mla_fp8_launch_params(
         p_mma_mbar_ptr: cute.struct.MemRange[Int64, config.p_mma_stage * 2]
         p_cor_mbar_ptr: cute.struct.MemRange[Int64, config.p_cor_stage * 2]
         mma_o_mbar_ptr: cute.struct.MemRange[Int64, config.mma_o_stage * 2]
+        load_scale_mbar_ptr: cute.struct.MemRange[
+            Int64, token_scale_stages * 2 if config.is_nvfp4 else 0
+        ]
 
         smem_p: cute.struct.Align[
             cute.struct.MemRange[q_dtype, cute.cosize(p_smem_layout_staged)],
@@ -950,6 +959,7 @@ def build_mla_fp8_launch_params(
             cute.struct.MemRange[kv_smem_dtype, cute.cosize(vc_smem_layout_staged)],
             align,
         ]
+        smem_token_scale: cute.struct.MemRange[config.acc_dtype, token_scale_elements]
         softmax_smem_exchange: cute.struct.MemRange[
             config.acc_dtype, num_compute_warps * threads_per_warp
         ]

@@ -218,6 +218,7 @@ def make_mla_fp8_mainloop_spec(
         p_cor_stages=config.p_cor_stage,
         mma_o_stages=config.mma_o_stage,
         cluster_scale=config.cluster_shape_mnk[0],
+        use_token_scale=config.is_nvfp4,
     )
     return MLAMainloopSpec(
         config=config,

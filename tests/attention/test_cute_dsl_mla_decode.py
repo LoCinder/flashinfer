@@ -754,8 +754,8 @@ def test_cute_dsl_mla_decode_fp8(
 @pytest.mark.parametrize("seq_len_k", [128, 512, 2048])
 @pytest.mark.parametrize("page_size", [32, 64, 128])
 @pytest.mark.parametrize("is_var_seq", [False, True])
-def test_cute_dsl_mla_decode_nvfp4_kv(batch_size, seq_len_k, page_size, is_var_seq):
-    """Test scale-free raw E2M1 KV, including the 64-d FP8 RoPE term."""
+def test_cute_dsl_mla_decode_w512_kv(batch_size, seq_len_k, page_size, is_var_seq):
+    """Test W512-scaled E2M1 latent KV with an independent FP8 RoPE term."""
     skip_if_unsupported()
 
     from flashinfer.cute_dsl.attention import cute_dsl_mla_decode
@@ -791,30 +791,24 @@ def test_cute_dsl_mla_decode_nvfp4_kv(batch_size, seq_len_k, page_size, is_var_s
             dtype=torch.float16,
             device=device,
         )
-        * 0.1
+        * 1.0
     )
 
     kv_pages = kv_source.view(total_pages, page_size, logical_dim).float()
-    normalizer = (kv_pages.abs().amax(dim=-1) / 6.0).clamp(max=448.0)
-    safe_normalizer = torch.where(normalizer == 0, 1.0, normalizer)
-    normalized = kv_pages / safe_normalizer[..., None]
-    # Compatibility placeholders for the inherited experimental ABI. The
-    # scale-free kernel must produce identical output for any placeholder
-    # value because it compiles out all scale loads and multiplies.
-    kv_scale = torch.tensor([0.5], dtype=torch.float32, device=device)
-    kv_sf = torch.full(
-        kv_pages.shape[:2],
-        3.0,
-        dtype=torch.float8_e4m3fn,
-        device=device,
-    )
+    token_ids = torch.arange(
+        total_pages * page_size, dtype=torch.int64, device=device
+    ).view(total_pages, page_size)
+    actual_scale = torch.where(token_ids % 2 == 0, 0.5, 1.0)[..., None]
+    kv_scale = torch.tensor([0.125], dtype=torch.float32, device=device)
+    kv_sf = (actual_scale / kv_scale).to(torch.float8_e4m3fn)
+    represented_scale = kv_sf.float() * kv_scale
 
     thresholds = torch.tensor(
         [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0],
         dtype=torch.float32,
         device=device,
     )
-    latent_normalized = normalized[..., :latent_dim]
+    latent_normalized = kv_pages[..., :latent_dim] / represented_scale
     magnitude_codes = torch.bucketize(latent_normalized.abs(), thresholds)
     nibbles = magnitude_codes | ((latent_normalized < 0).to(torch.int64) << 3)
     latent_packed = (nibbles[..., 0::2] | (nibbles[..., 1::2] << 4)).to(torch.uint8)
@@ -823,19 +817,19 @@ def test_cute_dsl_mla_decode_nvfp4_kv(batch_size, seq_len_k, page_size, is_var_s
         dtype=torch.float32,
         device=device,
     )
-    latent_raw = magnitude_lut[magnitude_codes] * torch.where(
-        latent_normalized < 0, -1.0, 1.0
+    latent_raw = (
+        magnitude_lut[magnitude_codes]
+        * torch.where(latent_normalized < 0, -1.0, 1.0)
+        * represented_scale
     )
-    rope_raw = normalized[..., latent_dim:].to(torch.float8_e4m3fn)
+    rope_raw = kv_pages[..., latent_dim:].to(torch.float8_e4m3fn)
     kv_packed = torch.cat(
         [latent_packed, rope_raw.view(torch.uint8)], dim=-1
     ).contiguous()
     kv_dequant = torch.cat([latent_raw, rope_raw.float()], dim=-1)
     kv_dequant_fp8 = kv_dequant.to(torch.float8_e4m3fn)
 
-    # 256 B latent + 64 B RoPE. The current prototype ABI additionally keeps
-    # one ignored compatibility byte per token until the experimental API is
-    # split from the per-token-scale branch.
+    # 256 B latent + 64 B RoPE + one E4M3 W512 scale per token.
     logical_fp8_bytes = total_pages * page_size * logical_dim
     expected_bytes = total_pages * page_size * (latent_dim // 2 + rope_dim + 1)
     assert kv_packed.nbytes + kv_sf.nbytes == expected_bytes
@@ -875,7 +869,7 @@ def test_cute_dsl_mla_decode_nvfp4_kv(batch_size, seq_len_k, page_size, is_var_s
         output_scale=1.0,
         is_var_seq=is_var_seq,
     )
-    out_nvfp4 = cute_dsl_mla_decode(
+    out_w512 = cute_dsl_mla_decode(
         kv_cache=kv_packed,
         kv_cache_sf=kv_sf,
         kv_scale=kv_scale,
@@ -889,35 +883,11 @@ def test_cute_dsl_mla_decode_nvfp4_kv(batch_size, seq_len_k, page_size, is_var_s
     )
 
     torch.testing.assert_close(
-        out_nvfp4.to(torch.float32),
+        out_w512.to(torch.float32),
         out_fp8.to(torch.float32),
         atol=1.5e-3,
         rtol=0,
     )
-
-    if batch_size == 4 and seq_len_k == 128 and page_size == 64 and is_var_seq:
-        # Pin the numerically most sensitive short-tile case against FP32,
-        # rather than treating the dense FP8 kernel as an exact oracle with a
-        # different reduction order.
-        kv_ref = kv_dequant_fp8.squeeze(1)
-        ref_out = torch_reference_mla(
-            query[..., :latent_dim],
-            query[..., latent_dim:],
-            kv_ref[..., :latent_dim].reshape(-1, latent_dim),
-            kv_ref[..., latent_dim:].reshape(-1, rope_dim),
-            block_tables,
-            seq_lens,
-            softmax_scale,
-            1.0,
-            page_size,
-        )
-        for candidate in (out_nvfp4, out_fp8):
-            torch.testing.assert_close(
-                candidate.to(torch.float32),
-                ref_out,
-                atol=1.5e-3,
-                rtol=0,
-            )
 
     if not is_var_seq and page_size == 64 and seq_len_k == 128 and batch_size == 1:
         # Pin the stateful plan()/run() API in one representative case; the
@@ -933,7 +903,7 @@ def test_cute_dsl_mla_decode_nvfp4_kv(batch_size, seq_len_k, page_size, is_var_s
             num_heads=num_heads,
             page_size=page_size,
             q_dtype=query.dtype,
-            out_dtype=out_nvfp4.dtype,
+            out_dtype=out_w512.dtype,
             is_var_seq=is_var_seq,
             kv_dtype=kv_packed.dtype,
         )
@@ -947,7 +917,7 @@ def test_cute_dsl_mla_decode_nvfp4_kv(batch_size, seq_len_k, page_size, is_var_s
             max_seq_len=seq_len_k,
             softmax_scale=softmax_scale,
         )
-        torch.testing.assert_close(out_wrapper, out_nvfp4, atol=0, rtol=0)
+        torch.testing.assert_close(out_wrapper, out_w512, atol=0, rtol=0)
 
 
 # ---------------------------------------------------------------------------

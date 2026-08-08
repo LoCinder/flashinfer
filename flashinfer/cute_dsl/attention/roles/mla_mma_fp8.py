@@ -63,6 +63,11 @@ class MLAMmaFP8Role:
         self.enable_pdl = config.enable_pdl
         self.is_var_split_kv = config.is_var_split_kv
         self.use_2cta_instrs = config.use_2cta_instrs
+        self.use_token_scale = config.is_nvfp4
+        self.num_scale_groups = config.num_scale_groups
+        self.qk_stages_per_scale_group = (
+            config.scale_group_width // config.mma_qk_tiler[2]
+        )
         self.acc_dtype = config.acc_dtype
         # Operand element types are populated by set_dtypes() — they are only
         # known at __call__ time on the kernel.  K/V may be raw E2M1 while
@@ -354,56 +359,187 @@ class MLAMmaFP8Role:
                     # === First QK tile (with Q wait) ===
                     q_handle = load_q_consumer.wait_and_advance()
 
-                    s_handle = mma_s_producer.acquire_and_advance()
                     kv_handle = load_k_consumer.wait_and_advance()
-                    for q_stage in range(self.iterations_qk_latent):
-                        self._gemm_qk_latent_one_stage(
-                            mma_qk_params,
-                            s_handle.index,
-                            kv_handle.index,
-                            q_stage,
-                            accumulate=(q_stage > 0),
-                        )
-                    for q_stage in range(self.iterations_qk_rope):
-                        self._gemm_qk_rope_one_stage(
-                            mma_qk_params,
-                            s_handle.index,
-                            kv_handle.index,
-                            q_stage,
-                            accumulate=True,
-                        )
-                    kv_handle.release()
-                    s_handle.commit()
-                    k_tile_count -= 1
-
-                    # === Interleaved QK + PV for remaining tiles ===
-                    while k_tile_count > 0:
-                        # QK
+                    if cutlass.const_expr(self.use_token_scale):
+                        for group in cutlass.range_constexpr(self.num_scale_groups):
+                            group_s_handle = mma_s_producer.acquire_and_advance()
+                            for inner in cutlass.range_constexpr(
+                                self.qk_stages_per_scale_group
+                            ):
+                                group_q_stage = (
+                                    group * self.qk_stages_per_scale_group + inner
+                                )
+                                self._gemm_qk_latent_one_stage(
+                                    mma_qk_params,
+                                    group_s_handle.index,
+                                    kv_handle.index,
+                                    group_q_stage,
+                                    accumulate=(inner > 0),
+                                )
+                            group_s_handle.commit()
+                        rope_s_handle = mma_s_producer.acquire_and_advance()
+                        for rope_stage in cutlass.range_constexpr(
+                            self.iterations_qk_rope
+                        ):
+                            self._gemm_qk_rope_one_stage(
+                                mma_qk_params,
+                                rope_s_handle.index,
+                                kv_handle.index,
+                                rope_stage,
+                                accumulate=(rope_stage > 0),
+                            )
+                        rope_s_handle.commit()
+                    else:
                         s_handle = mma_s_producer.acquire_and_advance()
-                        kv_handle = load_k_consumer.wait_and_advance()
-                        for q_stage in range(self.iterations_qk_latent):
+                        for dense_q_stage in range(self.iterations_qk_latent):
                             self._gemm_qk_latent_one_stage(
                                 mma_qk_params,
                                 s_handle.index,
                                 kv_handle.index,
-                                q_stage,
-                                accumulate=(q_stage > 0),
+                                dense_q_stage,
+                                accumulate=(dense_q_stage > 0),
                             )
-                        for q_stage in range(self.iterations_qk_rope):
+                        for dense_rope_stage in range(self.iterations_qk_rope):
                             self._gemm_qk_rope_one_stage(
                                 mma_qk_params,
                                 s_handle.index,
                                 kv_handle.index,
-                                q_stage,
+                                dense_rope_stage,
                                 accumulate=True,
                             )
-                        kv_handle.release()
                         s_handle.commit()
+                    kv_handle.release()
+                    k_tile_count -= 1
 
-                        # PV
+                    # === Interleaved QK + PV for remaining tiles ===
+                    if cutlass.const_expr(self.use_token_scale):
+                        while k_tile_count > 0:
+                            # Keep QK one tile ahead of PV, matching the dense
+                            # FP8 pipeline. This lets the compute warps start
+                            # softmax for the next tile while the MMA warp
+                            # consumes the previous tile's P operand.
+                            kv_handle = load_k_consumer.wait_and_advance()
+                            for group in cutlass.range_constexpr(self.num_scale_groups):
+                                group_s_handle = mma_s_producer.acquire_and_advance()
+                                for inner in cutlass.range_constexpr(
+                                    self.qk_stages_per_scale_group
+                                ):
+                                    group_q_stage = (
+                                        group * self.qk_stages_per_scale_group + inner
+                                    )
+                                    self._gemm_qk_latent_one_stage(
+                                        mma_qk_params,
+                                        group_s_handle.index,
+                                        kv_handle.index,
+                                        group_q_stage,
+                                        accumulate=(inner > 0),
+                                    )
+                                group_s_handle.commit()
+                            rope_s_handle = mma_s_producer.acquire_and_advance()
+                            for rope_stage in cutlass.range_constexpr(
+                                self.iterations_qk_rope
+                            ):
+                                self._gemm_qk_rope_one_stage(
+                                    mma_qk_params,
+                                    rope_s_handle.index,
+                                    kv_handle.index,
+                                    rope_stage,
+                                    accumulate=(rope_stage > 0),
+                                )
+                            rope_s_handle.commit()
+                            kv_handle.release()
+                            k_tile_count -= 1
+
+                            # W512 has one P operand, reused by both 256-column
+                            # output slices just like the raw ceiling path.
+                            group_p_handle = p_mma_consumer.wait_and_advance()
+                            v_handle = load_v_consumer.wait_and_advance()
+                            pv_acc = tiled_mma_pv.get(tcgen05.Field.ACCUMULATE)
+                            for acc_stage in cutlass.range_constexpr(
+                                self.iterations_pv_n
+                            ):
+                                group_o_handle = mma_o_producer.acquire_and_advance()
+                                for p_stage in range(self.iterations_pv_k):
+                                    self._gemm_pv_one_stage(
+                                        mma_pv_params,
+                                        group_p_handle.index,
+                                        v_handle.index,
+                                        p_stage,
+                                        acc_stage,
+                                        accumulate=(pv_acc or p_stage > 0),
+                                    )
+                                group_o_handle.commit()
+                            group_p_handle.release()
+                            v_handle.release()
+                            tiled_mma_pv.set(tcgen05.Field.ACCUMULATE, True)
+                    else:
+                        while k_tile_count > 0:
+                            # QK
+                            kv_handle = load_k_consumer.wait_and_advance()
+                            s_handle = mma_s_producer.acquire_and_advance()
+                            for dense_q_stage in range(self.iterations_qk_latent):
+                                self._gemm_qk_latent_one_stage(
+                                    mma_qk_params,
+                                    s_handle.index,
+                                    kv_handle.index,
+                                    dense_q_stage,
+                                    accumulate=(dense_q_stage > 0),
+                                )
+                            for dense_rope_stage in range(self.iterations_qk_rope):
+                                self._gemm_qk_rope_one_stage(
+                                    mma_qk_params,
+                                    s_handle.index,
+                                    kv_handle.index,
+                                    dense_rope_stage,
+                                    accumulate=True,
+                                )
+                            s_handle.commit()
+                            kv_handle.release()
+
+                            # PV
+                            p_handle = p_mma_consumer.wait_and_advance()
+                            v_handle = load_v_consumer.wait_and_advance()
+                            pv_acc = tiled_mma_pv.get(tcgen05.Field.ACCUMULATE)
+                            for acc_stage in range(self.iterations_pv_n):
+                                o_handle = mma_o_producer.acquire_and_advance()
+                                for p_stage in range(self.iterations_pv_k):
+                                    self._gemm_pv_one_stage(
+                                        mma_pv_params,
+                                        p_handle.index,
+                                        v_handle.index,
+                                        p_stage,
+                                        acc_stage,
+                                        accumulate=(pv_acc or p_stage > 0),
+                                    )
+                                o_handle.commit()
+                            p_handle.release()
+                            v_handle.release()
+                            tiled_mma_pv.set(tcgen05.Field.ACCUMULATE, True)
+
+                            k_tile_count -= 1
+
+                    q_handle.release()
+
+                    # === Final PV tile ===
+                    v_handle = load_v_consumer.wait_and_advance()
+                    pv_acc = tiled_mma_pv.get(tcgen05.Field.ACCUMULATE)
+                    if cutlass.const_expr(self.use_token_scale):
+                        final_p_handle = p_mma_consumer.wait_and_advance()
+                        for acc_stage in cutlass.range_constexpr(self.iterations_pv_n):
+                            final_o_handle = mma_o_producer.acquire_and_advance()
+                            for p_stage in range(self.iterations_pv_k):
+                                self._gemm_pv_one_stage(
+                                    mma_pv_params,
+                                    final_p_handle.index,
+                                    v_handle.index,
+                                    p_stage,
+                                    acc_stage,
+                                    accumulate=(pv_acc or p_stage > 0),
+                                )
+                            final_o_handle.commit()
+                        final_p_handle.release()
+                    else:
                         p_handle = p_mma_consumer.wait_and_advance()
-                        v_handle = load_v_consumer.wait_and_advance()
-                        pv_acc = tiled_mma_pv.get(tcgen05.Field.ACCUMULATE)
                         for acc_stage in range(self.iterations_pv_n):
                             o_handle = mma_o_producer.acquire_and_advance()
                             for p_stage in range(self.iterations_pv_k):
@@ -416,32 +552,8 @@ class MLAMmaFP8Role:
                                     accumulate=(pv_acc or p_stage > 0),
                                 )
                             o_handle.commit()
-                        v_handle.release()
                         p_handle.release()
-                        tiled_mma_pv.set(tcgen05.Field.ACCUMULATE, True)
-
-                        k_tile_count -= 1
-
-                    q_handle.release()
-
-                    # === Final PV tile ===
-                    p_handle = p_mma_consumer.wait_and_advance()
-                    v_handle = load_v_consumer.wait_and_advance()
-                    pv_acc = tiled_mma_pv.get(tcgen05.Field.ACCUMULATE)
-                    for acc_stage in range(self.iterations_pv_n):
-                        o_handle = mma_o_producer.acquire_and_advance()
-                        for p_stage in range(self.iterations_pv_k):
-                            self._gemm_pv_one_stage(
-                                mma_pv_params,
-                                p_handle.index,
-                                v_handle.index,
-                                p_stage,
-                                acc_stage,
-                                accumulate=(pv_acc or p_stage > 0),
-                            )
-                        o_handle.commit()
                     v_handle.release()
-                    p_handle.release()
 
             tile_sched.advance_to_next_work()
             work_tile = tile_sched.get_current_work()

@@ -82,13 +82,18 @@ class BlackwellMultiLatentAttentionForwardFP8:
         self.config = config
         self.fusion = fusion if fusion is not None else AttentionFusion()
         if config.is_nvfp4:
-            # Scale-free ceiling path: latent K/V uses unpack-TMA plus
-            # E4M3 x E2M1 MMA, while E4M3 RoPE preserves the original legal
-            # 64-d FP8 MMA. Compatibility scale arguments are not consumed.
+            # W512 per-token-scaled path: latent K/V uses unpack-TMA plus
+            # E4M3 x E2M1 MMA, while independent E4M3 RoPE preserves the
+            # original legal 64-d FP8 MMA path.
             if schedule is not None and not isinstance(schedule, MLAWarpScheduleFP8):
                 raise TypeError("raw-E2M1 MLA requires MLAWarpScheduleFP8")
             raw_e2m1_schedule = (
-                schedule if schedule is not None else MLA_DECODE_FP8_SCHEDULE
+                schedule
+                if schedule is not None
+                else MLAWarpScheduleFP8(
+                    softmax_reg_num=240,
+                    correction_reg_num=208,
+                )
             )
             self.schedule: MLAWarpScheduleFP8 = raw_e2m1_schedule
             self.mainloop = make_mla_fp8_mainloop_spec(config, raw_e2m1_schedule)
@@ -136,19 +141,19 @@ class BlackwellMultiLatentAttentionForwardFP8:
 
         if cutlass.const_expr(self.config.is_nvfp4):
             if cutlass.const_expr(self.q_dtype != cutlass.Float8E4M3FN):
-                raise TypeError("raw-E2M1 MLA requires an E4M3 query")
+                raise TypeError("W512 E2M1 MLA requires an E4M3 query")
             if cutlass.const_expr(self.k_storage_dtype != cutlass.Uint8):
-                raise TypeError("raw-E2M1 MLA requires byte-packed latent data")
+                raise TypeError("W512 E2M1 MLA requires byte-packed latent data")
             if cutlass.const_expr(c_rope.element_type != cutlass.Float8E4M3FN):
-                raise TypeError("raw-E2M1 MLA requires normalized E4M3 K-RoPE")
+                raise TypeError("W512 E2M1 MLA requires independent E4M3 K-RoPE")
             if cutlass.const_expr(
                 c_latent_sf is None or c_latent_sf.element_type != cutlass.Float8E4M3FN
             ):
-                raise TypeError("raw-E2M1 ceiling ABI requires an E4M3 placeholder")
+                raise TypeError("W512 E2M1 MLA requires E4M3 per-token scales")
             if cutlass.const_expr(
                 kv_scale is None or kv_scale.element_type != cutlass.Float32
             ):
-                raise TypeError("raw-E2M1 MLA requires an FP32 global scale")
+                raise TypeError("W512 E2M1 MLA requires an FP32 global scale")
         elif cutlass.const_expr(
             self.q_dtype != self.k_dtype or self.q_dtype != self.v_dtype
         ):
@@ -200,8 +205,16 @@ class BlackwellMultiLatentAttentionForwardFP8:
             c_latent_sf = cute.make_tensor(
                 c_latent_sf.iterator,
                 cute.make_layout(
-                    (c_latent_sf.shape[1], c_latent_sf.shape[0]),
-                    stride=(c_latent_sf.stride[1], c_latent_sf.stride[0]),
+                    (
+                        c_latent_sf.shape[1],
+                        c_latent_sf.shape[2],
+                        c_latent_sf.shape[0],
+                    ),
+                    stride=(
+                        c_latent_sf.stride[1],
+                        c_latent_sf.stride[2],
+                        c_latent_sf.stride[0],
+                    ),
                 ),
             )
         else:
@@ -463,6 +476,11 @@ class BlackwellMultiLatentAttentionForwardFP8:
         p_mma_prod, p_mma_cons = pipes["p_mma"]
         p_cor_prod, p_cor_cons = pipes["p_cor"]
         mma_o_prod, mma_o_cons = pipes["mma_o"]
+        load_scale_prod, load_scale_cons = (
+            pipes["load_scale"]
+            if cutlass.const_expr(self.config.is_nvfp4)
+            else (None, None)
+        )
 
         pipeline_init_arrive(
             cluster_shape_mn=self.config.cluster_shape_mnk,
@@ -506,6 +524,28 @@ class BlackwellMultiLatentAttentionForwardFP8:
             p_smem_layout_staged.outer,
             swizzle=p_smem_layout_staged.inner,
         )
+        token_scale_stages = self.config.mma_s_stage if self.config.is_nvfp4 else 1
+        token_scale_shape = (
+            (
+                self.config.mma_qk_tiler[1],
+                self.config.num_scale_groups,
+                token_scale_stages,
+            )
+            if self.config.is_nvfp4
+            else (1, 1, 1)
+        )
+        token_scale_stride = (
+            (
+                self.config.num_scale_groups,
+                1,
+                self.config.mma_qk_tiler[1] * self.config.num_scale_groups,
+            )
+            if self.config.is_nvfp4
+            else (1, 1, 1)
+        )
+        sTokenScale = storage.smem_token_scale.get_tensor(
+            cute.make_layout(token_scale_shape, stride=token_scale_stride)
+        )
         softmax_smem_exchange = storage.softmax_smem_exchange.get_tensor(
             cute.make_layout(
                 self.config.num_compute_warps * self.schedule.threads_per_warp
@@ -521,6 +561,15 @@ class BlackwellMultiLatentAttentionForwardFP8:
 
         if cutlass.const_expr(self.config.enable_pdl):
             cute.arch.griddepcontrol_wait()
+
+        # Define the tensor-global reconstruction scale outside the dynamic
+        # warp-role branches. The K loader folds it into every staged W512
+        # token scale before QK and PV consume that shared value.
+        token_global_scale = (
+            mKVScale[0]
+            if cutlass.const_expr(self.config.is_nvfp4)
+            else cutlass.Float32(1.0)
+        )
 
         # /////////////////////////////////////////////////////////////////////
         #  Empty warps
@@ -554,6 +603,9 @@ class BlackwellMultiLatentAttentionForwardFP8:
                 sQ_rope=sQ_rope,
                 sKC=sKC_for_tma,
                 sKC_rope=sKC_rope_for_tma,
+                mTokenSF=mCLSF,
+                token_global_scale=token_global_scale,
+                sTokenScale=sTokenScale,
             )
             self.loader_k_role.run(
                 tma_common_params,
@@ -563,6 +615,7 @@ class BlackwellMultiLatentAttentionForwardFP8:
                 block_split_kvs,
                 load_q_prod,
                 load_k_prod,
+                load_scale_prod,
                 tile_sched_params,
             )
 
@@ -641,11 +694,6 @@ class BlackwellMultiLatentAttentionForwardFP8:
                 tcgen05.CtaGroup.TWO,
                 self.config.mma_qk_tiler[:2],
             )
-            token_global_scale = (
-                mKVScale[0]
-                if cutlass.const_expr(self.config.is_nvfp4)
-                else cutlass.Float32(1.0)
-            )
             self.compute_role.run(
                 split_kv,
                 cache_seqs,
@@ -653,15 +701,14 @@ class BlackwellMultiLatentAttentionForwardFP8:
                 tile_sched_params,
                 tmem_ptr=None,
                 mma_s_consumer=mma_s_cons,
+                load_scale_consumer=load_scale_cons,
                 p_mma_producer=p_mma_prod,
                 p_cor_producer=p_cor_prod,
                 softmax_smem_exchange=softmax_smem_exchange,
                 mAccO=mAccO,
                 mO=mO,
                 mCL=mCL,
-                mTokenSF=mCLSF,
-                mPT=mPT,
-                token_global_scale=token_global_scale,
+                sTokenScale=sTokenScale,
                 K=None,
                 L=mCL.shape[1],
                 tiled_mma_qk=compute_tiled_mma_qk,

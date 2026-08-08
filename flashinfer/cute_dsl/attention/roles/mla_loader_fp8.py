@@ -46,6 +46,9 @@ class MLAFP8LoaderKRole:
         self.is_var_split_kv = config.is_var_split_kv
         self.iterations_qk_latent = config.iterations_qk_latent
         self.iterations_qk_rope = config.iterations_qk_rope
+        self.use_token_scale = config.is_nvfp4
+        self.stage_token_scale = True
+        self.num_scale_groups = config.num_scale_groups
 
     @cute.jit
     def _get_k_tile_count(
@@ -244,6 +247,80 @@ class MLAFP8LoaderKRole:
                 )
 
     @cute.jit
+    def _load_scale_one_tile(
+        self,
+        common_params: SimpleNamespace,
+        qk_params: SimpleNamespace,
+        k_index: cutlass.Int32,
+        scale_handle,
+    ):
+        """Coalesced load and E4M3->FP32 expansion of one W512 scale tile.
+
+        The staged value combines the E4M3 per-token factor with the
+        tensor-global scale. Both QK and PV consume that complete
+        reconstruction scale.
+        """
+        tidx, _, _ = cute.arch.thread_idx()
+        lane_idx = tidx % 32
+        values_per_lane = self.mma_qk_tiler[1] // 32
+        local_n = lane_idx * values_per_lane
+        kv_idx = k_index * self.mma_qk_tiler[1] + local_n
+
+        scale_layout = cute.make_layout(
+            (values_per_lane, self.num_scale_groups),
+            stride=(self.num_scale_groups, 1),
+        )
+        rScale = cute.make_rmem_tensor(scale_layout, qk_params.mTokenSF.element_type)
+        rScale.fill(qk_params.mTokenSF.element_type(0.0))
+        # Lanes beyond a short final tile must not dereference a nonexistent
+        # page-table slot. A partially valid lane is still safe because pages
+        # are fully allocated; invalid elements are zeroed below.
+        if cute.elem_less(kv_idx, common_params.K):
+            page_slot = kv_idx // self.page_size
+            token_in_page = kv_idx - page_slot * self.page_size
+            physical_page = common_params.mPT[page_slot]
+            if cutlass.const_expr(self.page_size % values_per_lane == 0):
+                src_offset = (
+                    token_in_page * qk_params.mTokenSF.stride[0]
+                    + physical_page * qk_params.mTokenSF.stride[2]
+                )
+                gScale = cute.make_tensor(
+                    qk_params.mTokenSF.iterator + src_offset,
+                    scale_layout,
+                )
+                cute.autovec_copy(gScale, rScale)
+            else:
+                for i in cutlass.range_constexpr(values_per_lane):
+                    token_idx = kv_idx + i
+                    if cute.elem_less(token_idx, common_params.K):
+                        token_page_slot = token_idx // self.page_size
+                        token_in_physical_page = (
+                            token_idx - token_page_slot * self.page_size
+                        )
+                        token_physical_page = common_params.mPT[token_page_slot]
+                        for group in cutlass.range_constexpr(self.num_scale_groups):
+                            rScale[i, group] = qk_params.mTokenSF[
+                                token_in_physical_page, group, token_physical_page
+                            ]
+
+        sScale = cute.make_tensor(
+            qk_params.sTokenScale.iterator
+            + local_n * self.num_scale_groups
+            + scale_handle.index * self.mma_qk_tiler[1] * self.num_scale_groups,
+            scale_layout,
+        )
+        for i in cutlass.range_constexpr(values_per_lane):
+            for group in cutlass.range_constexpr(self.num_scale_groups):
+                sScale[i, group] = (
+                    rScale[i, group].to(cutlass.Float32) * qk_params.token_global_scale
+                    if cute.elem_less(kv_idx + i, common_params.K)
+                    else cutlass.Float32(0.0)
+                )
+
+        cute.arch.fence_view_async_shared()
+        scale_handle.commit()
+
+    @cute.jit
     def run(
         self,
         common_params: SimpleNamespace,
@@ -253,6 +330,7 @@ class MLAFP8LoaderKRole:
         block_split_kvs: cute.Tensor,
         load_q_producer: PipelineProducer,
         load_k_producer: PipelineProducer,
+        load_scale_producer: PipelineProducer,
         tile_sched_params: MLAStaticTileSchedulerParams,
     ):
         """Tile-scheduler loop for Q/K loader warp.
@@ -280,6 +358,7 @@ class MLAFP8LoaderKRole:
                     blk_coord=blk_coord,
                     local_split_kv=local_split_kv,
                     mPT=common_params.mPT,
+                    K=cache_seqs[blk_coord[2]],
                 )
                 self._setup_tma_partitions(tile_params, qk_params)
 
@@ -298,7 +377,16 @@ class MLAFP8LoaderKRole:
                         k_handle.barrier,
                         k_handle.index,
                     )
-
+                    if cutlass.const_expr(
+                        self.use_token_scale and self.stage_token_scale
+                    ):
+                        scale_handle = load_scale_producer.acquire_and_advance()
+                        self._load_scale_one_tile(
+                            tile_params,
+                            qk_params,
+                            k_index,
+                            scale_handle,
+                        )
                     k_index += 1
                     k_tile_count -= 1
 
@@ -307,6 +395,8 @@ class MLAFP8LoaderKRole:
 
         load_q_producer.tail()
         load_k_producer.tail()
+        if cutlass.const_expr(self.use_token_scale and self.stage_token_scale):
+            load_scale_producer.tail()
 
 
 class MLAFP8LoaderVRole:

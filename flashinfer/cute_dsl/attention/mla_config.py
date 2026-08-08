@@ -55,10 +55,11 @@ class MLAConfig:
 
     # FP8 flag — selects FP8-specific tiler, stages, and register budgets
     is_fp8: bool = False
-    # Experimental raw-E2M1 KV flag — latent K/V is packed E2M1 and K-RoPE is
-    # E4M3, so the native 64-d FP8 RoPE MMA remains legal.  The ceiling branch
-    # deliberately ignores the compatibility scale arguments.
+    # Experimental per-token-scaled raw-E2M1 KV flag. Latent K/V is packed
+    # E2M1 with one E4M3 scale per token and 512 latent dimensions. K-RoPE
+    # remains an independent E4M3 field.
     is_nvfp4: bool = False
+    scale_group_width: int = 512
 
     # Pipeline stage counts — shared between FP16 and FP8
     load_q_stage: int = 1
@@ -99,6 +100,10 @@ class MLAConfig:
     @property
     def iterations_qk_latent(self) -> int:
         return self.latent_dim // self.mma_qk_tiler[2]
+
+    @property
+    def num_scale_groups(self) -> int:
+        return self.latent_dim // self.scale_group_width
 
     @property
     def iterations_qk_rope(self) -> int:

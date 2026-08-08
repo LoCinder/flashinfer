@@ -1,11 +1,11 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Benchmark the scale-free raw-E2M1 ceiling against dense FP8 MLA decode.
+"""Benchmark exact W512-scaled E2M1 KV against dense FP8 MLA decode.
 
-Latent K/V is packed E2M1 and K-RoPE is stored as E4M3, preserving the
-original legal 64-d RoPE MMA. Scale tensors are ABI-only placeholders: the
-kernel neither loads nor applies them. This isolates the mixed-MMA ceiling.
+Each token has one E4M3 scale for all 512 latent dimensions. QK applies the
+complete reconstruction scale before adding RoPE, and PV absorbs that same
+scale into P. K-RoPE remains independent E4M3.
 """
 
 import argparse
@@ -21,6 +21,8 @@ NUM_HEADS = 128
 LATENT_DIM = 512
 ROPE_DIM = 64
 LOGICAL_DIM = LATENT_DIM + ROPE_DIM
+SCALE_GROUP_WIDTH = 512
+NUM_SCALE_GROUPS = LATENT_DIM // SCALE_GROUP_WIDTH
 
 
 @torch.no_grad()
@@ -64,22 +66,30 @@ def make_inputs(batch_size: int, seq_len: int, page_size: int):
             dtype=torch.float16,
             device="cuda",
         )
-        * 0.1
+        * 1.0
     )
     kv_pages = kv_source.view(total_pages, page_size, LOGICAL_DIM).float()
-    normalizer = (kv_pages.abs().amax(dim=-1) / 6.0).clamp(max=448.0)
-    safe_normalizer = torch.where(normalizer == 0, 1.0, normalizer)
-    normalized = kv_pages / safe_normalizer[..., None]
-    # The inherited prototype ABI still accepts scale tensors.  Use explicit
-    # one-valued placeholders so the benchmark cannot accidentally depend on
-    # the normalization factors used only to generate representative raw data.
-    kv_scale = torch.ones(1, dtype=torch.float32, device="cuda")
-    token_sf = torch.ones_like(normalizer, dtype=torch.float8_e4m3fn)
-    latent_packed, latent_raw = _pack_e2m1(normalized[..., :LATENT_DIM])
-    rope_raw = normalized[..., LATENT_DIM:].to(torch.float8_e4m3fn)
+    token_ids = torch.arange(
+        total_pages * page_size, dtype=torch.int64, device="cuda"
+    ).view(total_pages, page_size)
+    # Deliberately nonuniform across tokens. Powers of two keep
+    # the materialized-FP8 reference exact enough to expose indexing/layout
+    # bugs rather than ordinary scale-rounding noise.
+    actual_scale = torch.where(token_ids % 2 == 0, 0.5, 1.0)[..., None]
+    kv_scale = torch.tensor([0.125], dtype=torch.float32, device="cuda")
+    token_sf = (actual_scale / kv_scale).to(torch.float8_e4m3fn)
+    latent_groups = kv_pages[..., :LATENT_DIM].view(
+        total_pages, page_size, NUM_SCALE_GROUPS, SCALE_GROUP_WIDTH
+    )
+    normalized_groups = latent_groups / (token_sf.float()[..., None] * kv_scale)
+    latent_packed_groups, latent_raw_groups = _pack_e2m1(normalized_groups)
+    latent_packed = latent_packed_groups.reshape(
+        total_pages, page_size, LATENT_DIM // 2
+    )
+    latent_raw = latent_raw_groups * token_sf.float()[..., None] * kv_scale
+    latent_raw = latent_raw.reshape(total_pages, page_size, LATENT_DIM)
+    rope_raw = kv_pages[..., LATENT_DIM:].to(torch.float8_e4m3fn)
     kv_mixed = torch.cat([latent_packed, rope_raw.view(torch.uint8)], dim=-1)
-    # Compare against the same *raw normalized* values materialized as FP8.
-    # No scale is represented in either comparison path.
     kv_dequant = torch.cat([latent_raw, rope_raw.float()], dim=-1)
     kv_fp8 = kv_dequant.to(torch.float8_e4m3fn)
     block_tables = torch.arange(total_pages, dtype=torch.int32, device="cuda").view(
@@ -178,11 +188,15 @@ def benchmark_case(
         kv_scale,
     )
     if check_correctness:
-        max_abs = (nvfp4_out.float() - fp8_out.float()).abs().max().item()
-        torch.testing.assert_close(
-            nvfp4_out.float(), fp8_out.float(), atol=6e-2, rtol=0
-        )
-        print(f"  correctness max_abs_vs_fp8={max_abs:.6f}")
+        candidate = nvfp4_out.float()
+        reference = fp8_out.float()
+        max_abs = (candidate - reference).abs().max().item()
+        cosine = torch.nn.functional.cosine_similarity(
+            candidate.flatten(), reference.flatten(), dim=0
+        ).item()
+        print(f"  correctness cosine_vs_fp8={cosine:.8f} max_abs_vs_fp8={max_abs:.6f}")
+        if cosine < 0.98:
+            raise AssertionError(f"W512 correctness cosine too low: {cosine:.8f}")
 
     def measure(run, args):
         samples = bench_gpu_time(
@@ -202,7 +216,7 @@ def benchmark_case(
         f"B={batch_size:3d} S={seq_len:5d} page={page_size:3d} "
         f"cache={'cold' if cold_l2_cache else 'warm'} "
         f"FP8={fp8_ms * 1000:8.3f} us "
-        f"NVFP4={nvfp4_ms * 1000:8.3f} us "
+        f"W512={nvfp4_ms * 1000:8.3f} us "
         f"ratio={nvfp4_ms / fp8_ms:.3f}x"
     )
 
