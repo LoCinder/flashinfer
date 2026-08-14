@@ -84,7 +84,8 @@ class BlackwellMultiLatentAttentionForwardFP8:
         if config.is_nvfp4:
             # Scale-free ceiling path: latent K/V uses unpack-TMA plus
             # E4M3 x E3M2 MMA, while E4M3 RoPE preserves the original legal
-            # 64-d FP8 MMA. Compatibility scale arguments are not consumed.
+            # 64-d FP8 MMA. One global KV scale is folded into softmax and the
+            # output epilogue, so no per-element dequantization is required.
             if schedule is not None and not isinstance(schedule, MLAWarpScheduleFP8):
                 raise TypeError("raw-E3M2 MLA requires MLAWarpScheduleFP8")
             raw_e2m1_schedule = (
@@ -646,6 +647,9 @@ class BlackwellMultiLatentAttentionForwardFP8:
                 if cutlass.const_expr(self.config.is_nvfp4)
                 else cutlass.Float32(1.0)
             )
+            effective_softmax_scale_log2 = (
+                softmax_scale_log2 * token_global_scale
+            )
             self.compute_role.run(
                 split_kv,
                 cache_seqs,
@@ -666,7 +670,7 @@ class BlackwellMultiLatentAttentionForwardFP8:
                 L=mCL.shape[1],
                 tiled_mma_qk=compute_tiled_mma_qk,
                 sP=sP,
-                softmax_scale_log2=softmax_scale_log2,
+                softmax_scale_log2=effective_softmax_scale_log2,
                 tmem=tmem,
                 params=params,
             )
@@ -693,9 +697,14 @@ class BlackwellMultiLatentAttentionForwardFP8:
                 H=mQL.shape[0],
                 cta_m_offset=cta_m_offset,
             )
+            output_global_scale = (
+                mKVScale[0]
+                if cutlass.const_expr(self.config.is_nvfp4)
+                else cutlass.Float32(1.0)
+            )
             corr_epilogue_params = SimpleNamespace(
-                output_scale=output_scale,
-                softmax_scale_log2=softmax_scale_log2,
+                output_scale=output_scale * output_global_scale,
+                softmax_scale_log2=softmax_scale_log2 * output_global_scale,
                 mAccLSE=mAccLSE,
                 mLSE=mLSE,
             )

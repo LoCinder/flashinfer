@@ -763,7 +763,9 @@ class BatchMLADecodeCuteDSLWrapper:
             Ignored E4M3 compatibility placeholder with shape
             ``[num_pages, page_size]`` for the experimental ceiling ABI.
         kv_scale : Optional[torch.Tensor]
-            Ignored one-element FP32 compatibility placeholder.
+            One-element FP32 global KV scale. Raw E3M2 latent and E4M3 RoPE
+            are stored divided by this value; the kernel folds it into the
+            softmax and output epilogue scales.
 
         Returns
         -------
@@ -1056,7 +1058,8 @@ def cute_dsl_mla_decode(
         Ignored E4M3 placeholder with shape ``[num_pages, page_size]``.
         Supplying it together with ``kv_scale`` selects the raw-E3M2 path.
     kv_scale : Optional[torch.Tensor], default=None
-        Ignored one-element FP32 compatibility placeholder.
+        One-element FP32 global KV scale. Raw E3M2 latent and E4M3 RoPE are
+        stored divided by this value.
 
     Returns
     -------
