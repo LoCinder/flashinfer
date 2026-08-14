@@ -40,6 +40,39 @@ _NVFP4_SHORT_MMA_QK_TILE_N = 64
 _NVFP4_SHORT_MAX_SEQ_LEN = 2048
 
 
+def _raw_fp6_latent_nbytes(kv_lora_rank: int) -> int:
+    """Packed E3M2 uses three bytes for every four logical values."""
+    if kv_lora_rank % 4 != 0:
+        raise ValueError("raw-E3M2 kv_lora_rank must be divisible by 4")
+    return kv_lora_rank * 3 // 4
+
+
+def _split_raw_fp6_cache(
+    kv_cache: torch.Tensor,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split one allocation containing planar packed-latent and RoPE data.
+
+    The public tensor keeps the compact ``[page, token, bytes_per_token]``
+    envelope, but its flat storage is two planes: all packed FP6 latent bytes
+    followed by all FP8 RoPE bytes.  Keeping the planes separate gives each
+    TMA tensor a naturally aligned integral stride without padding each token.
+    """
+    num_pages, page_size, _ = kv_cache.shape
+    latent_nbytes = _raw_fp6_latent_nbytes(kv_lora_rank)
+    token_count = num_pages * page_size
+    latent_numel = token_count * latent_nbytes
+    flat = kv_cache.view(torch.uint8).reshape(-1)
+    c_latent = flat[:latent_numel].view(num_pages, page_size, latent_nbytes)
+    c_rope = (
+        flat[latent_numel:]
+        .view(num_pages, page_size, qk_rope_head_dim)
+        .view(torch.float8_e4m3fn)
+    )
+    return c_latent, c_rope
+
+
 # ---------------------------------------------------------------------------
 # Cached helpers (deterministic for the same args ⇒ safe to @functools.cache)
 # ---------------------------------------------------------------------------
@@ -183,11 +216,10 @@ def _make_mla_fake_tensors(
         stride=(cute.sym_int(), cute.sym_int(), cute.sym_int(), 1),
         assumed_align=16,
     )
-    # The scale-free ceiling path has a mixed byte-addressed cache row: packed
-    # E2M1 latent followed by E4M3 RoPE. Only the latent slice is recast to
-    # logical Float4 inside the kernel.
+    # The scale-free ceiling path has packed E3M2 latent and E4M3 RoPE planes
+    # in one byte-addressed allocation. Only latent is recast to logical FP6.
     kv_storage_dtype = cutlass.Uint8 if use_nvfp4 else cutlass_dtype
-    latent_shape = kv_lora_rank // 2 if use_nvfp4 else sym_latent
+    latent_shape = _raw_fp6_latent_nbytes(kv_lora_rank) if use_nvfp4 else sym_latent
     rope_storage_dtype = cutlass_dtype
     rope_shape = qk_rope_head_dim if use_nvfp4 else sym_rope
     c_latent_fake = cute.runtime.make_fake_tensor(
@@ -312,7 +344,7 @@ def _make_mla_config(
         is_fp8=is_fp8,
         is_nvfp4=use_nvfp4,
         mma_o_stage=2 if is_fp8 else 1,
-        # Raw-E2M1 mixed-MMA ceiling prototype reuses the dense TMA loader;
+        # Raw-E3M2 mixed-MMA ceiling prototype reuses the dense TMA loader;
         # keep its K pipeline depth for an apples-to-apples schedule.
         load_k_stage=3,
         load_v_stage=2,
@@ -534,7 +566,7 @@ class BatchMLADecodeCuteDSLWrapper:
             None uses standard softmax attention.
         kv_dtype : Optional[torch.dtype]
             KV storage dtype. Defaults to ``q_dtype``. Pass ``torch.uint8`` for
-            the experimental scale-free ceiling cache: packed E2M1 latent
+            the experimental scale-free ceiling cache: packed E3M2 latent
             followed by E4M3 RoPE. The query must remain E4M3.
         """
         self._kv_lora_rank = kv_lora_rank
@@ -546,11 +578,11 @@ class BatchMLADecodeCuteDSLWrapper:
         self._use_nvfp4 = self._kv_dtype == torch.uint8
         if self._use_nvfp4 and q_dtype != torch.float8_e4m3fn:
             raise ValueError(
-                "raw-E2M1 KV is currently supported only with an FP8 E4M3 query"
+                "raw-E3M2 KV is currently supported only with an FP8 E4M3 query"
             )
         if not self._use_nvfp4 and self._kv_dtype != q_dtype:
             raise ValueError(
-                "kv_dtype must match q_dtype unless it is the uint8 raw-E2M1 "
+                "kv_dtype must match q_dtype unless it is the uint8 raw-E3M2 "
                 f"ceiling format, got q_dtype={q_dtype} and "
                 f"kv_dtype={self._kv_dtype}"
             )
@@ -664,12 +696,12 @@ class BatchMLADecodeCuteDSLWrapper:
         if self._use_nvfp4:
             if kv_cache.dtype != torch.uint8:
                 raise ValueError(
-                    "raw-E2M1 ceiling kv_cache must have dtype "
+                    "raw-E3M2 ceiling kv_cache must have dtype "
                     f"torch.uint8, got {kv_cache.dtype}"
                 )
             if kv_cache_sf is None or kv_scale is None:
                 raise ValueError(
-                    "raw-E2M1 ceiling ABI requires kv_cache_sf and kv_scale "
+                    "raw-E3M2 ceiling ABI requires kv_cache_sf and kv_scale "
                     "placeholders"
                 )
             if kv_cache_sf.dtype not in {
@@ -785,7 +817,9 @@ class BatchMLADecodeCuteDSLWrapper:
                     f"kv_cache_sf must be 2D or 3D, got ndim={kv_cache_sf.dim()}"
                 )
 
-            expected_storage_dim = self._kv_lora_rank // 2 + self._qk_rope_head_dim
+            expected_storage_dim = (
+                _raw_fp6_latent_nbytes(self._kv_lora_rank) + self._qk_rope_head_dim
+            )
             if kv_cache.shape[-1] != expected_storage_dim:
                 raise ValueError(
                     f"mixed kv_cache.shape[-1]={kv_cache.shape[-1]}, "
@@ -806,14 +840,13 @@ class BatchMLADecodeCuteDSLWrapper:
                     "q, kv_cache, kv_cache_sf, and kv_scale must be on one device"
                 )
             if not kv_cache.is_contiguous() or not kv_cache_sf.is_contiguous():
-                raise ValueError("raw-E2M1 kv_cache and kv_cache_sf must be contiguous")
+                raise ValueError("raw-E3M2 kv_cache and kv_cache_sf must be contiguous")
 
-            # Pass packed bytes through TVM-FFI.  The kernel recasts the
-            # pointer to Float4 and restores the logical last dimension.
-            kv_cache_u8 = kv_cache.view(torch.uint8)
-            latent_packed = self._kv_lora_rank // 2
-            c_latent_k = kv_cache_u8[:, :, :latent_packed]
-            c_rope_k = kv_cache_u8[:, :, latent_packed:].view(torch.float8_e4m3fn)
+            # Pass the two compact planes through TVM-FFI. The kernel recasts
+            # latent bytes to FP6 and restores the logical last dimension.
+            c_latent_k, c_rope_k = _split_raw_fp6_cache(
+                kv_cache, self._kv_lora_rank, self._qk_rope_head_dim
+            )
             c_latent_sf_k = kv_cache_sf.view(torch.float8_e4m3fn)
             c_rope_sf_k = None
         else:
@@ -969,8 +1002,8 @@ def cute_dsl_mla_decode(
         [B, q_len, H, D_qk] where D_qk = kv_lora_rank + qk_rope_head_dim
     kv_cache : torch.Tensor
         Dense KV has shape ``[num_pages, page_size, D_ckv + D_kpe]``.
-        The raw-E2M1 ceiling format has storage dimension
-        ``D_ckv / 2 + D_kpe``: packed latent followed by E4M3 RoPE. Both forms
+        The raw-E3M2 ceiling format has storage dimension
+        ``3 * D_ckv / 4 + D_kpe``: packed latent followed by E4M3 RoPE. Both forms
         also accept a singleton head axis.
     workspace_buffer : torch.Tensor
         Pre-allocated workspace buffer (int8 or uint8). Required size depends on batch size
@@ -1021,7 +1054,7 @@ def cute_dsl_mla_decode(
         softmax attention.
     kv_cache_sf : Optional[torch.Tensor], default=None
         Ignored E4M3 placeholder with shape ``[num_pages, page_size]``.
-        Supplying it together with ``kv_scale`` selects the raw-E2M1 path.
+        Supplying it together with ``kv_scale`` selects the raw-E3M2 path.
     kv_scale : Optional[torch.Tensor], default=None
         Ignored one-element FP32 compatibility placeholder.
 
@@ -1038,13 +1071,13 @@ def cute_dsl_mla_decode(
     if use_nvfp4:
         if kv_cache_sf is None or kv_scale is None:
             raise ValueError(
-                "raw-E2M1 ceiling ABI requires kv_cache_sf and kv_scale placeholders"
+                "raw-E3M2 ceiling ABI requires kv_cache_sf and kv_scale placeholders"
             )
         if query.dtype != torch.float8_e4m3fn:
-            raise ValueError("raw-E2M1 KV currently requires an FP8 E4M3 query")
+            raise ValueError("raw-E3M2 KV currently requires an FP8 E4M3 query")
         if kv_cache.dtype != torch.uint8:
             raise ValueError(
-                "raw-E2M1 ceiling kv_cache must have dtype "
+                "raw-E3M2 ceiling kv_cache must have dtype "
                 f"torch.uint8, got {kv_cache.dtype}"
             )
         if kv_cache_sf.dtype not in {torch.uint8, torch.float8_e4m3fn}:
@@ -1087,7 +1120,7 @@ def cute_dsl_mla_decode(
     q_latent_k = query[..., :kv_lora_rank]
     q_rope_k = query[..., kv_lora_rank:]
 
-    # KV cache slices. Latent stays packed E2M1 while RoPE stays E4M3. Both are
+    # KV cache planes. Latent stays packed E3M2 while RoPE stays E4M3. Both are
     # consumed directly by MMA; compatibility scale tensors are ignored.
     if use_nvfp4:
         if kv_cache_sf.dim() == 3:
@@ -1099,7 +1132,7 @@ def cute_dsl_mla_decode(
                 f"kv_cache_sf must be 2D or 3D, got ndim={kv_cache_sf.dim()}"
             )
 
-        expected_storage_dim = kv_lora_rank // 2 + qk_rope_head_dim
+        expected_storage_dim = _raw_fp6_latent_nbytes(kv_lora_rank) + qk_rope_head_dim
         if kv_cache.shape[-1] != expected_storage_dim:
             raise ValueError(
                 f"mixed kv_cache.shape[-1]={kv_cache.shape[-1]}, "
@@ -1116,12 +1149,11 @@ def cute_dsl_mla_decode(
         if kv_scale.device != query.device:
             raise ValueError("kv_scale must be on the same device as query")
         if not kv_cache.is_contiguous() or not kv_cache_sf.is_contiguous():
-            raise ValueError("raw-E2M1 kv_cache and kv_cache_sf must be contiguous")
+            raise ValueError("raw-E3M2 kv_cache and kv_cache_sf must be contiguous")
 
-        kv_cache_u8 = kv_cache.view(torch.uint8)
-        latent_packed = kv_lora_rank // 2
-        c_latent_k = kv_cache_u8[:, :, :latent_packed]
-        c_rope_k = kv_cache_u8[:, :, latent_packed:].view(torch.float8_e4m3fn)
+        c_latent_k, c_rope_k = _split_raw_fp6_cache(
+            kv_cache, kv_lora_rank, qk_rope_head_dim
+        )
         c_latent_sf_k = kv_cache_sf.view(torch.float8_e4m3fn)
         c_rope_sf_k = None
     else:

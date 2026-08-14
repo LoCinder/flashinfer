@@ -83,10 +83,10 @@ class BlackwellMultiLatentAttentionForwardFP8:
         self.fusion = fusion if fusion is not None else AttentionFusion()
         if config.is_nvfp4:
             # Scale-free ceiling path: latent K/V uses unpack-TMA plus
-            # E4M3 x E2M1 MMA, while E4M3 RoPE preserves the original legal
+            # E4M3 x E3M2 MMA, while E4M3 RoPE preserves the original legal
             # 64-d FP8 MMA. Compatibility scale arguments are not consumed.
             if schedule is not None and not isinstance(schedule, MLAWarpScheduleFP8):
-                raise TypeError("raw-E2M1 MLA requires MLAWarpScheduleFP8")
+                raise TypeError("raw-E3M2 MLA requires MLAWarpScheduleFP8")
             raw_e2m1_schedule = (
                 schedule if schedule is not None else MLA_DECODE_FP8_SCHEDULE
             )
@@ -129,26 +129,26 @@ class BlackwellMultiLatentAttentionForwardFP8:
         self.q_dtype: Type[cutlass.Numeric] = q_latent.element_type
         self.k_storage_dtype: Type[cutlass.Numeric] = c_latent.element_type
         self.k_dtype: Type[cutlass.Numeric] = (
-            cutlass.Float4E2M1FN if self.config.is_nvfp4 else self.k_storage_dtype
+            cutlass.Float6E3M2FN if self.config.is_nvfp4 else self.k_storage_dtype
         )
         self.v_dtype: Type[cutlass.Numeric] = self.k_dtype
         self.o_dtype: Type[cutlass.Numeric] = o.element_type
 
         if cutlass.const_expr(self.config.is_nvfp4):
             if cutlass.const_expr(self.q_dtype != cutlass.Float8E4M3FN):
-                raise TypeError("raw-E2M1 MLA requires an E4M3 query")
+                raise TypeError("raw-E3M2 MLA requires an E4M3 query")
             if cutlass.const_expr(self.k_storage_dtype != cutlass.Uint8):
-                raise TypeError("raw-E2M1 MLA requires byte-packed latent data")
+                raise TypeError("raw-E3M2 MLA requires byte-packed latent data")
             if cutlass.const_expr(c_rope.element_type != cutlass.Float8E4M3FN):
-                raise TypeError("raw-E2M1 MLA requires normalized E4M3 K-RoPE")
+                raise TypeError("raw-E3M2 MLA requires normalized E4M3 K-RoPE")
             if cutlass.const_expr(
                 c_latent_sf is None or c_latent_sf.element_type != cutlass.Float8E4M3FN
             ):
-                raise TypeError("raw-E2M1 ceiling ABI requires an E4M3 placeholder")
+                raise TypeError("raw-E3M2 ceiling ABI requires an E4M3 placeholder")
             if cutlass.const_expr(
                 kv_scale is None or kv_scale.element_type != cutlass.Float32
             ):
-                raise TypeError("raw-E2M1 MLA requires an FP32 global scale")
+                raise TypeError("raw-E3M2 MLA requires an FP32 global scale")
         elif cutlass.const_expr(
             self.q_dtype != self.k_dtype or self.q_dtype != self.v_dtype
         ):
@@ -181,21 +181,21 @@ class BlackwellMultiLatentAttentionForwardFP8:
 
         if cutlass.const_expr(self.config.is_nvfp4):
 
-            def _reinterpret_3d_nvfp4(t):
-                fp4_ptr = cute.recast_ptr(t.iterator, dtype=cutlass.Float4E2M1FN)
+            def _reinterpret_3d_raw_fp6(t):
+                fp6_ptr = cute.recast_ptr(t.iterator, dtype=cutlass.Float6E3M2FN)
                 return cute.make_tensor(
-                    fp4_ptr,
+                    fp6_ptr,
                     cute.make_layout(
-                        (t.shape[1], t.shape[2] * 2, t.shape[0]),
+                        (t.shape[1], t.shape[2] * 4 // 3, t.shape[0]),
                         stride=(
-                            t.stride[1] * 2,
+                            t.stride[1] * 4 // 3,
                             1,
-                            t.stride[0] * 2,
+                            t.stride[0] * 4 // 3,
                         ),
                     ),
                 )
 
-            c_latent = _reinterpret_3d_nvfp4(c_latent)
+            c_latent = _reinterpret_3d_raw_fp6(c_latent)
             c_rope = _reinterpret_3d_kv(c_rope)
             c_latent_sf = cute.make_tensor(
                 c_latent_sf.iterator,
@@ -533,8 +533,8 @@ class BlackwellMultiLatentAttentionForwardFP8:
                 _setmaxregister_decrease(self.schedule.other_reg_num)
 
         # /////////////////////////////////////////////////////////////////////
-        #  Dense-TMA loader topology.  In the raw-E2M1 prototype the same
-        #  loader roles move sub-byte Float4 payloads directly into SMEM.
+        #  Dense-TMA loader topology.  In the raw-E3M2 prototype the same
+        #  loader roles move sub-byte Float6 payloads directly into SMEM.
         # /////////////////////////////////////////////////////////////////////
         fp8_schedule = cast(MLAWarpScheduleFP8, self.schedule)
         if warp_idx == fp8_schedule.load_tma_k_warp_id:

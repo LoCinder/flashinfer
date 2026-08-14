@@ -643,7 +643,7 @@ def build_mla_fp8_launch_params(
     v_major_mode = OperandMajorMode.MN
     p_major_mode = OperandMajorMode.K
     # F8F6F4 consumes an unpacked low-precision SMEM representation. TMA
-    # expands each packed E2M1 latent nibble into one byte. RoPE remains E4M3
+    # expands each packed E3M2 latent value into one byte. RoPE remains E4M3
     # so the original 64-d FP8 MMA path stays legal and numerically complete.
     kv_smem_dtype = cutlass.Uint8 if config.is_nvfp4 else k_dtype
     rope_smem_dtype = q_dtype if config.is_nvfp4 else k_dtype
@@ -826,9 +826,9 @@ def build_mla_fp8_launch_params(
         cta_layout_vmnk.shape,
     )
 
-    # Both dense FP8 and the raw-E2M1 ceiling prototype use paged TMA.
-    # With Float4E2M1FN tensors the descriptor lowers to the sub-byte 16U4
-    # tensor-map format and writes one byte container per E2M1 nibble into the
+    # Both dense FP8 and the raw-E3M2 ceiling prototype use paged TMA.
+    # With Float6E3M2FN tensors the descriptor lowers to the sub-byte 16U6
+    # tensor-map format and writes one byte container per E3M2 value into the
     # MMA-compatible SMEM layout.
     kc_smem_layout = cute.select(kc_latent_smem_layout_for_tma, mode=[0])
     tma_atom_c_latent, tma_tensor_c_latent = make_paged_tiled_tma_atom(

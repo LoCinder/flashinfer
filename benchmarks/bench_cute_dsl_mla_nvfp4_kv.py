@@ -1,9 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Benchmark the scale-free raw-E2M1 ceiling against dense FP8 MLA decode.
+"""Benchmark the scale-free raw-E3M2 ceiling against dense FP8 MLA decode.
 
-Latent K/V is packed E2M1 and K-RoPE is stored as E4M3, preserving the
+Latent K/V is packed E3M2 and K-RoPE is stored as E4M3, preserving the
 original legal 64-d RoPE MMA. Scale tensors are ABI-only placeholders: the
 kernel neither loads nor applies them. This isolates the mixed-MMA ceiling.
 """
@@ -24,19 +24,63 @@ LOGICAL_DIM = LATENT_DIM + ROPE_DIM
 
 
 @torch.no_grad()
-def _pack_e2m1(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    thresholds = torch.tensor(
-        [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0],
+def _pack_e3m2(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Round to finite E3M2 and densely pack four 6-bit codes into 3 bytes."""
+    magnitude_lut = torch.tensor(
+        [
+            0.0,
+            0.0625,
+            0.125,
+            0.1875,
+            0.25,
+            0.3125,
+            0.375,
+            0.4375,
+            0.5,
+            0.625,
+            0.75,
+            0.875,
+            1.0,
+            1.25,
+            1.5,
+            1.75,
+            2.0,
+            2.5,
+            3.0,
+            3.5,
+            4.0,
+            5.0,
+            6.0,
+            7.0,
+            8.0,
+            10.0,
+            12.0,
+            14.0,
+            16.0,
+            20.0,
+            24.0,
+            28.0,
+        ],
         dtype=torch.float32,
         device=values.device,
     )
+    thresholds = (magnitude_lut[:-1] + magnitude_lut[1:]) * 0.5
     magnitude_codes = torch.bucketize(values.abs().float(), thresholds)
-    nibbles = magnitude_codes | ((values < 0).to(torch.int64) << 3)
-    packed = (nibbles[..., 0::2] | (nibbles[..., 1::2] << 4)).to(torch.uint8)
-    magnitude_lut = torch.tensor(
-        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0],
-        dtype=torch.float32,
-        device=values.device,
+    codes = magnitude_codes | ((values < 0).to(torch.int64) << 5)
+    groups = codes.view(*codes.shape[:-1], codes.shape[-1] // 4, 4)
+    packed24 = (
+        groups[..., 0]
+        | (groups[..., 1] << 6)
+        | (groups[..., 2] << 12)
+        | (groups[..., 3] << 18)
+    )
+    packed = (
+        torch.stack(
+            [packed24 & 0xFF, (packed24 >> 8) & 0xFF, (packed24 >> 16) & 0xFF],
+            dim=-1,
+        )
+        .flatten(-2)
+        .to(torch.uint8)
     )
     dequantized = magnitude_lut[magnitude_codes] * torch.where(values < 0, -1.0, 1.0)
     return packed, dequantized
@@ -67,7 +111,7 @@ def make_inputs(batch_size: int, seq_len: int, page_size: int):
         * 0.1
     )
     kv_pages = kv_source.view(total_pages, page_size, LOGICAL_DIM).float()
-    normalizer = (kv_pages.abs().amax(dim=-1) / 6.0).clamp(max=448.0)
+    normalizer = (kv_pages.abs().amax(dim=-1) / 28.0).clamp(max=448.0)
     safe_normalizer = torch.where(normalizer == 0, 1.0, normalizer)
     normalized = kv_pages / safe_normalizer[..., None]
     # The inherited prototype ABI still accepts scale tensors.  Use explicit
@@ -75,9 +119,13 @@ def make_inputs(batch_size: int, seq_len: int, page_size: int):
     # the normalization factors used only to generate representative raw data.
     kv_scale = torch.ones(1, dtype=torch.float32, device="cuda")
     token_sf = torch.ones_like(normalizer, dtype=torch.float8_e4m3fn)
-    latent_packed, latent_raw = _pack_e2m1(normalized[..., :LATENT_DIM])
+    latent_packed, latent_raw = _pack_e3m2(normalized[..., :LATENT_DIM])
     rope_raw = normalized[..., LATENT_DIM:].to(torch.float8_e4m3fn)
-    kv_mixed = torch.cat([latent_packed, rope_raw.view(torch.uint8)], dim=-1)
+    # One compact allocation, laid out as two planes. This preserves the ideal
+    # 384B FP6 latent + 64B FP8 RoPE footprint without per-token padding.
+    kv_mixed = torch.cat(
+        [latent_packed.reshape(-1), rope_raw.view(torch.uint8).reshape(-1)]
+    ).view(total_pages, page_size, LATENT_DIM * 3 // 4 + ROPE_DIM)
     # Compare against the same *raw normalized* values materialized as FP8.
     # No scale is represented in either comparison path.
     kv_dequant = torch.cat([latent_raw, rope_raw.float()], dim=-1)
@@ -167,7 +215,7 @@ def benchmark_case(
         seq_len,
         page_size,
     )
-    nvfp4_run, nvfp4_args, nvfp4_out = make_runner(
+    raw_fp6_run, raw_fp6_args, raw_fp6_out = make_runner(
         query,
         kv_packed,
         block_tables,
@@ -178,9 +226,9 @@ def benchmark_case(
         kv_scale,
     )
     if check_correctness:
-        max_abs = (nvfp4_out.float() - fp8_out.float()).abs().max().item()
+        max_abs = (raw_fp6_out.float() - fp8_out.float()).abs().max().item()
         torch.testing.assert_close(
-            nvfp4_out.float(), fp8_out.float(), atol=6e-2, rtol=0
+            raw_fp6_out.float(), fp8_out.float(), atol=6e-2, rtol=0
         )
         print(f"  correctness max_abs_vs_fp8={max_abs:.6f}")
 
@@ -197,13 +245,13 @@ def benchmark_case(
         return float(np.median(samples))
 
     fp8_ms = measure(fp8_run, fp8_args)
-    nvfp4_ms = measure(nvfp4_run, nvfp4_args)
+    raw_fp6_ms = measure(raw_fp6_run, raw_fp6_args)
     print(
         f"B={batch_size:3d} S={seq_len:5d} page={page_size:3d} "
         f"cache={'cold' if cold_l2_cache else 'warm'} "
         f"FP8={fp8_ms * 1000:8.3f} us "
-        f"NVFP4={nvfp4_ms * 1000:8.3f} us "
-        f"ratio={nvfp4_ms / fp8_ms:.3f}x"
+        f"RAWFP6={raw_fp6_ms * 1000:8.3f} us "
+        f"ratio={raw_fp6_ms / fp8_ms:.3f}x"
     )
 
 
@@ -261,7 +309,7 @@ def main():
     )
     parser.add_argument(
         "--profile-mode",
-        choices=["fp8", "nvfp4-kv"],
+        choices=["fp8", "raw-fp6"],
         help="Run only the first case once inside a CUDA profiler API range.",
     )
     parser.add_argument(

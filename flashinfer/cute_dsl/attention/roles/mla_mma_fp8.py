@@ -65,7 +65,7 @@ class MLAMmaFP8Role:
         self.use_2cta_instrs = config.use_2cta_instrs
         self.acc_dtype = config.acc_dtype
         # Operand element types are populated by set_dtypes() — they are only
-        # known at __call__ time on the kernel.  K/V may be raw E2M1 while
+        # known at __call__ time on the kernel.  K/V may be raw E3M2 while
         # Q/P remain E4M3 in the mixed-MMA ceiling prototype.
 
     def set_dtypes(
@@ -106,7 +106,7 @@ class MLAMmaFP8Role:
     def _make_local_qk_rope_mma(self) -> cute.TiledMma:
         """QK-RoPE MMA.
 
-        The per-token-scale raw-E2M1 path keeps normalized RoPE in E4M3. This
+        The scale-free raw-E3M2 path keeps normalized RoPE in E4M3. This
         separate FP8 MMA is therefore both legal at K=64 and avoids padding or
         software expansion of RoPE.
         """
@@ -115,7 +115,7 @@ class MLAMmaFP8Role:
         )
         return sm100_utils.make_trivial_tiled_mma(
             self.q_dtype,
-            self.q_dtype if self.k_dtype == cutlass.Float4E2M1FN else self.k_dtype,
+            self.q_dtype if self.k_dtype == cutlass.Float6E3M2FN else self.k_dtype,
             cute.nvgpu.OperandMajorMode.K,
             cute.nvgpu.OperandMajorMode.K,
             self.acc_dtype,
@@ -282,7 +282,7 @@ class MLAMmaFP8Role:
         """MMA warp orchestration for FP8 MLA decode."""
         tSrQ = tiled_mma_qk.make_fragment_A(sQ)
         tSrKC = tiled_mma_qk.make_fragment_B(sKC)
-        if cutlass.const_expr(self.k_dtype == cutlass.Float4E2M1FN):
+        if cutlass.const_expr(self.k_dtype == cutlass.Float6E3M2FN):
             rope_mma = self._make_local_qk_rope_mma()
             tSrQ_rope = rope_mma.make_fragment_A(sQ_rope)
             tSrKC_rope = rope_mma.make_fragment_B(sKC_rope)
