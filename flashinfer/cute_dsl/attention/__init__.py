@@ -76,6 +76,9 @@ from .wrappers.batch_prefill import (
 from .wrappers.batch_mla import (
     BatchMLADecodeCuteDSLWrapper,
 )
+from .wrappers.batch_mla_fp4 import (
+    BatchMLADecodeCuteDSLFP4Wrapper,
+)
 from .wrappers.batch_decode import (
     BatchDecodeCuteDSLWrapper,
     BatchDecodePagedCuteDSLWrapper,
