@@ -29,9 +29,7 @@ class MLAComputeFP4Role(MLAComputeRole):
     def __init__(self, config: MLAConfigFP4, fusion: AttentionFusion):
         super().__init__(config, fusion)
         self.use_token_scale = True
-        self.stage_token_scale = True
         self.num_scale_groups = config.num_scale_groups
-        self.page_size = config.page_size
         self.softmax_reg_num = 240
 
     @cute.jit

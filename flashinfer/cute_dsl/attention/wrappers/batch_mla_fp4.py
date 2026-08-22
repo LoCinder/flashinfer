@@ -68,14 +68,9 @@ def _make_mla_fp4_fake_tensors(
         assumed_align=16,
     )
     c_latent_sf = cute.runtime.make_fake_tensor(
-        cutlass.Float8E4M3FN,
+        cutlass.Float32,
         (sym_kv_batch, sym_seq_kv, 1),
         stride=(cute.sym_int(), 1, 1),
-        assumed_align=16,
-    )
-    kv_scale = cute.runtime.make_fake_compact_tensor(
-        cutlass.Float32,
-        (1,),
         assumed_align=16,
     )
     return (
@@ -90,7 +85,6 @@ def _make_mla_fp4_fake_tensors(
         workspace,
         cache_seqs,
         block_split_kvs,
-        kv_scale,
     )
 
 
@@ -145,7 +139,6 @@ def _compile_mla_fp4_kernel(
         workspace,
         cache_seqs,
         block_split_kvs,
-        kv_scale,
     ) = _make_mla_fp4_fake_tensors(
         torch_to_cutlass_dtype(torch_out_dtype),
         is_workspace_size_zero,
@@ -171,7 +164,6 @@ def _compile_mla_fp4_kernel(
         c_latent,
         c_rope,
         c_latent_sf,
-        kv_scale,
         page_table,
         output,
         lse,
@@ -191,7 +183,7 @@ class BatchMLADecodeCuteDSLFP4Wrapper(BatchMLADecodeCuteDSLWrapper):
     """Stateful W512 FP4 MLA decode wrapper.
 
     The query and independent RoPE cache are E4M3. The 512-value latent cache
-    is packed E2M1 and has one E4M3 scale per token plus one FP32 global scale.
+    is packed E2M1 and has one effective FP32 scale per token.
     """
 
     @flashinfer_api
@@ -295,7 +287,6 @@ class BatchMLADecodeCuteDSLFP4Wrapper(BatchMLADecodeCuteDSLWrapper):
         q: torch.Tensor,
         kv_cache: torch.Tensor,
         kv_cache_sf: Optional[torch.Tensor],
-        kv_scale: Optional[torch.Tensor],
         out: Optional[torch.Tensor],
     ) -> None:
         if q.ndim != 4:
@@ -312,12 +303,10 @@ class BatchMLADecodeCuteDSLFP4Wrapper(BatchMLADecodeCuteDSLWrapper):
             )
         if kv_cache.dtype != torch.uint8:
             raise ValueError("FP4 kv_cache must have dtype torch.uint8")
-        if kv_cache_sf is None or kv_scale is None:
-            raise ValueError("FP4 MLA requires kv_cache_sf and kv_scale")
-        if kv_cache_sf.dtype not in {torch.uint8, torch.float8_e4m3fn}:
-            raise ValueError("kv_cache_sf must contain E4M3 per-token scales")
-        if kv_scale.dtype != torch.float32 or kv_scale.numel() != 1:
-            raise ValueError("kv_scale must be a one-element float32 tensor")
+        if kv_cache_sf is None:
+            raise ValueError("FP4 MLA requires kv_cache_sf")
+        if kv_cache_sf.dtype != torch.float32:
+            raise ValueError("kv_cache_sf must contain FP32 per-token scales")
         if out is not None and out.dtype != self._o_dtype:
             raise ValueError(
                 f"out.dtype={out.dtype} does not match planned {self._o_dtype}"
@@ -335,13 +324,12 @@ class BatchMLADecodeCuteDSLFP4Wrapper(BatchMLADecodeCuteDSLWrapper):
         output_scale: float = 1.0,
         out: Optional[torch.Tensor] = None,
         kv_cache_sf: Optional[torch.Tensor] = None,
-        kv_scale: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run W512 FP4 MLA using the same plan/run shape as the dense wrapper."""
 
         if self._compiled_kernel is None:
             raise RuntimeError("Call plan() before run().")
-        self._validate_run_inputs(q, kv_cache, kv_cache_sf, kv_scale, out)
+        self._validate_run_inputs(q, kv_cache, kv_cache_sf, out)
 
         if kv_cache.dim() == 4:
             if kv_cache.shape[1] != 1:
@@ -378,14 +366,8 @@ class BatchMLADecodeCuteDSLFP4Wrapper(BatchMLADecodeCuteDSLWrapper):
                 f"kv_cache_sf must have shape {expected_sf_shape}, "
                 f"got {tuple(kv_cache_sf.shape)}"
             )
-        if (
-            q.device != kv_cache.device
-            or q.device != kv_cache_sf.device
-            or q.device != kv_scale.device
-        ):
-            raise ValueError(
-                "q, kv_cache, kv_cache_sf, and kv_scale must share a device"
-            )
+        if q.device != kv_cache.device or q.device != kv_cache_sf.device:
+            raise ValueError("q, kv_cache, and kv_cache_sf must share a device")
         if not kv_cache.is_contiguous() or not kv_cache_sf.is_contiguous():
             raise ValueError("kv_cache and kv_cache_sf must be contiguous")
         if max_seq_len <= 0:
@@ -398,7 +380,7 @@ class BatchMLADecodeCuteDSLFP4Wrapper(BatchMLADecodeCuteDSLWrapper):
         kv_cache_u8 = kv_cache.view(torch.uint8)
         c_latent = kv_cache_u8[..., :latent_packed]
         c_rope = kv_cache_u8[..., latent_packed:].view(torch.float8_e4m3fn)
-        c_latent_sf = kv_cache_sf.view(torch.float8_e4m3fn)
+        c_latent_sf = kv_cache_sf
 
         split_kv, workspace_size = _get_split_kv_and_workspace_size(
             batch_size,
@@ -457,7 +439,6 @@ class BatchMLADecodeCuteDSLFP4Wrapper(BatchMLADecodeCuteDSLWrapper):
             c_latent,
             c_rope,
             c_latent_sf,
-            kv_scale,
             block_tables,
             out,
             lse,

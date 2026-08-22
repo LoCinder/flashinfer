@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import cutlass
 import cutlass.cute as cute
+import cutlass.cute.nvgpu.cpasync as cpasync
 from cutlass.pipeline import PipelineProducer
 
 from ..mla_config_fp4 import MLAConfigFP4
@@ -18,7 +19,7 @@ from .mla_loader_fp8 import MLAFP8LoaderKRole, MLAFP8LoaderVRole
 
 
 class MLAFP4LoaderKRole(MLAFP8LoaderKRole):
-    """Reuse the FP8 Q/K TMA path and add one staged W512 scale per token."""
+    """Reuse the FP8 Q/K TMA path and stage one FP32 scale per token."""
 
     def __init__(self, config: MLAConfigFP4):
         super().__init__(config)
@@ -32,7 +33,7 @@ class MLAFP4LoaderKRole(MLAFP8LoaderKRole):
         k_index: cutlass.Int32,
         scale_handle,
     ):
-        """Load E4M3 token scales and fold in the tensor-global FP32 scale."""
+        """Load effective FP32 token scales into the compute pipeline."""
 
         tidx, _, _ = cute.arch.thread_idx()
         lane_idx = tidx % 32
@@ -44,54 +45,58 @@ class MLAFP4LoaderKRole(MLAFP8LoaderKRole):
             (values_per_lane, self.num_scale_groups),
             stride=(self.num_scale_groups, 1),
         )
-        r_scale = cute.make_rmem_tensor(scale_layout, qk_params.mTokenSF.element_type)
-        r_scale.fill(qk_params.mTokenSF.element_type(0.0))
+        scale_copy_atom = cute.make_copy_atom(
+            cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.ALWAYS),
+            cutlass.Float32,
+            num_bits_per_copy=128,
+        )
+        scale_stage_offset = (
+            local_n * self.num_scale_groups
+            + scale_handle.index * self.mma_qk_tiler[1] * self.num_scale_groups
+        )
+        scale_stage_offset = cute.assume(scale_stage_offset, values_per_lane)
+        s_scale = cute.make_tensor(
+            qk_params.sTokenScale.iterator + scale_stage_offset,
+            scale_layout,
+        )
 
-        if cute.elem_less(kv_idx, common_params.K):
+        # A page boundary cannot split this aligned per-lane vector, so full
+        # lanes can copy directly to shared memory without register staging.
+        can_vector_copy = (
+            cute.elem_less(kv_idx + values_per_lane - 1, common_params.K)
+            if cutlass.const_expr(self.page_size % values_per_lane == 0)
+            else False
+        )
+        if can_vector_copy:
             page_slot = kv_idx // self.page_size
             token_in_page = kv_idx - page_slot * self.page_size
             physical_page = common_params.mPT[page_slot]
-            if cutlass.const_expr(self.page_size % values_per_lane == 0):
-                src_offset = (
-                    token_in_page * qk_params.mTokenSF.stride[0]
-                    + physical_page * qk_params.mTokenSF.stride[2]
-                )
-                g_scale = cute.make_tensor(
-                    qk_params.mTokenSF.iterator + src_offset,
-                    scale_layout,
-                )
-                cute.autovec_copy(g_scale, r_scale)
-            else:
-                for i in cutlass.range_constexpr(values_per_lane):
-                    token_idx = kv_idx + i
+            src_offset = (
+                token_in_page * qk_params.mTokenSF.stride[0]
+                + physical_page * qk_params.mTokenSF.stride[2]
+            )
+            src_offset = cute.assume(src_offset, values_per_lane)
+            g_scale = cute.make_tensor(
+                qk_params.mTokenSF.iterator + src_offset,
+                scale_layout,
+            )
+            cute.copy(scale_copy_atom, g_scale, s_scale)
+        else:
+            for i in cutlass.range_constexpr(values_per_lane):
+                token_idx = kv_idx + i
+                for group in cutlass.range_constexpr(self.num_scale_groups):
+                    s_scale[i, group] = cutlass.Float32(0.0)
                     if cute.elem_less(token_idx, common_params.K):
                         token_page_slot = token_idx // self.page_size
                         token_in_physical_page = (
                             token_idx - token_page_slot * self.page_size
                         )
                         token_physical_page = common_params.mPT[token_page_slot]
-                        for group in cutlass.range_constexpr(self.num_scale_groups):
-                            r_scale[i, group] = qk_params.mTokenSF[
-                                token_in_physical_page,
-                                group,
-                                token_physical_page,
-                            ]
-
-        s_scale = cute.make_tensor(
-            qk_params.sTokenScale.iterator
-            + local_n * self.num_scale_groups
-            + scale_handle.index * self.mma_qk_tiler[1] * self.num_scale_groups,
-            scale_layout,
-        )
-        for i in cutlass.range_constexpr(values_per_lane):
-            for group in cutlass.range_constexpr(self.num_scale_groups):
-                s_scale[i, group] = (
-                    r_scale[i, group].to(cutlass.Float32) * qk_params.token_global_scale
-                    if cute.elem_less(kv_idx + i, common_params.K)
-                    else cutlass.Float32(0.0)
-                )
-
-        cute.arch.fence_view_async_shared()
+                        s_scale[i, group] = qk_params.mTokenSF[
+                            token_in_physical_page,
+                            group,
+                            token_physical_page,
+                        ]
         scale_handle.commit()
 
     @cute.jit

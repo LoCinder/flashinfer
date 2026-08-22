@@ -3,7 +3,7 @@
 
 """Benchmark W512 per-token FP4 KV against dense FP8 MLA decode.
 
-Each token has one E4M3 scale for all 512 latent dimensions. QK applies the
+Each token has one effective FP32 scale for all 512 latent dimensions. QK applies the
 complete reconstruction scale before adding RoPE, and PV absorbs that same
 scale into P. K-RoPE remains independent E4M3.
 """
@@ -79,17 +79,16 @@ def make_inputs(batch_size: int, seq_len: int, page_size: int):
     # the materialized-FP8 reference exact enough to expose indexing/layout
     # bugs rather than ordinary scale-rounding noise.
     actual_scale = torch.where(token_ids % 2 == 0, 0.5, 1.0)[..., None]
-    kv_scale = torch.tensor([0.125], dtype=torch.float32, device="cuda")
-    token_sf = (actual_scale / kv_scale).to(torch.float8_e4m3fn)
+    token_sf = actual_scale.to(torch.float32)
     latent_groups = kv_pages[..., :LATENT_DIM].view(
         total_pages, page_size, NUM_SCALE_GROUPS, SCALE_GROUP_WIDTH
     )
-    normalized_groups = latent_groups / (token_sf.float()[..., None] * kv_scale)
+    normalized_groups = latent_groups / (token_sf[..., None])
     latent_packed_groups, latent_raw_groups = _pack_e2m1(normalized_groups)
     latent_packed = latent_packed_groups.reshape(
         total_pages, page_size, LATENT_DIM // 2
     )
-    latent_raw = latent_raw_groups * token_sf.float()[..., None] * kv_scale
+    latent_raw = latent_raw_groups * token_sf[..., None]
     latent_raw = latent_raw.reshape(total_pages, page_size, LATENT_DIM)
     rope_raw = kv_pages[..., LATENT_DIM:].to(torch.float8_e4m3fn)
     kv_mixed = torch.cat([latent_packed, rope_raw.view(torch.uint8)], dim=-1)
@@ -99,7 +98,7 @@ def make_inputs(batch_size: int, seq_len: int, page_size: int):
         batch_size, pages_per_batch
     )
     seq_lens = torch.full((batch_size,), seq_len, dtype=torch.int32, device="cuda")
-    return query, kv_mixed, token_sf, kv_scale, kv_fp8, block_tables, seq_lens
+    return query, kv_mixed, token_sf, kv_fp8, block_tables, seq_lens
 
 
 def make_runner(
@@ -110,7 +109,6 @@ def make_runner(
     seq_len: int,
     page_size: int,
     kv_cache_sf: torch.Tensor | None = None,
-    kv_scale: torch.Tensor | None = None,
 ):
     workspace = torch.empty(256 * 1024 * 1024, dtype=torch.int8, device="cuda")
     wrapper = (
@@ -140,7 +138,7 @@ def make_runner(
         device="cuda",
     )
 
-    def run(q, kv, tables, lengths, output, scales, global_scale):
+    def run(q, kv, tables, lengths, output, scales):
         run_args = dict(
             q=q,
             kv_cache=kv,
@@ -152,7 +150,6 @@ def make_runner(
         )
         if scales is not None:
             run_args["kv_cache_sf"] = scales
-            run_args["kv_scale"] = global_scale
         wrapper.run(**run_args)
 
     args = (
@@ -162,7 +159,6 @@ def make_runner(
         seq_lens,
         out,
         kv_cache_sf,
-        kv_scale,
     )
     run(*args)
     torch.cuda.synchronize()
@@ -177,7 +173,7 @@ def benchmark_case(
     check_correctness: bool,
 ):
     torch.manual_seed(42)
-    query, kv_packed, kv_sf, kv_scale, kv_fp8, block_tables, seq_lens = make_inputs(
+    query, kv_packed, kv_sf, kv_fp8, block_tables, seq_lens = make_inputs(
         batch_size, seq_len, page_size
     )
     fp8_run, fp8_args, fp8_out = make_runner(
@@ -196,7 +192,6 @@ def benchmark_case(
         seq_len,
         page_size,
         kv_sf,
-        kv_scale,
     )
     if check_correctness:
         candidate = fp4_out.float()
@@ -240,7 +235,7 @@ def profile_case(
 ):
     """Run one warmed MLA launch inside a CUDA profiler API capture range."""
     torch.manual_seed(42)
-    query, kv_packed, kv_sf, kv_scale, kv_fp8, block_tables, seq_lens = make_inputs(
+    query, kv_packed, kv_sf, kv_fp8, block_tables, seq_lens = make_inputs(
         batch_size, seq_len, page_size
     )
     if mode == "fp8":
@@ -261,7 +256,6 @@ def profile_case(
             seq_len,
             page_size,
             kv_sf,
-            kv_scale,
         )
     for _ in range(5):
         run(*run_args)

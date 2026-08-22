@@ -36,7 +36,7 @@ from .scheduler.mla_persistent import LOG2_E, MAX_SPLITS, MLAStaticTileScheduler
 
 
 class BlackwellMultiLatentAttentionForwardFP4(BlackwellMultiLatentAttentionForwardFP8):
-    """Mixed E4M3-query/E2M1-latent MLA with one scale per 512 values."""
+    """Mixed E4M3-query/E2M1-latent MLA with one FP32 scale per token."""
 
     def __init__(
         self,
@@ -58,7 +58,6 @@ class BlackwellMultiLatentAttentionForwardFP4(BlackwellMultiLatentAttentionForwa
         c_latent: cute.Tensor,
         c_rope: cute.Tensor,
         c_latent_sf: Optional[cute.Tensor],
-        kv_scale: Optional[cute.Tensor],
         page_table: cute.Tensor,
         o: cute.Tensor,
         lse: cute.Tensor,
@@ -84,13 +83,9 @@ class BlackwellMultiLatentAttentionForwardFP4(BlackwellMultiLatentAttentionForwa
         if cutlass.const_expr(c_rope.element_type != cutlass.Float8E4M3FN):
             raise TypeError("W512 E2M1 MLA requires independent E4M3 K-RoPE")
         if cutlass.const_expr(
-            c_latent_sf is None or c_latent_sf.element_type != cutlass.Float8E4M3FN
+            c_latent_sf is None or c_latent_sf.element_type != cutlass.Float32
         ):
-            raise TypeError("W512 E2M1 MLA requires E4M3 per-token scales")
-        if cutlass.const_expr(
-            kv_scale is None or kv_scale.element_type != cutlass.Float32
-        ):
-            raise TypeError("W512 E2M1 MLA requires an FP32 global scale")
+            raise TypeError("W512 E2M1 MLA requires FP32 per-token scales")
 
         def _reinterpret_4d(t):
             return cute.make_tensor(
@@ -246,7 +241,6 @@ class BlackwellMultiLatentAttentionForwardFP4(BlackwellMultiLatentAttentionForwa
             lp.tma_atom_c_latent_transpose,
             lp.tma_tensor_c_latent_transpose,
             c_latent_sf,
-            kv_scale,
             page_table,
             o,
             lse,
@@ -317,7 +311,6 @@ class BlackwellMultiLatentAttentionForwardFP4(BlackwellMultiLatentAttentionForwa
         tma_atom_c_latent_transpose: Optional[cute.CopyAtom],
         mCLT: cute.Tensor,
         mCLSF: Optional[cute.Tensor],
-        mKVScale: Optional[cute.Tensor],
         mPT: cute.Tensor,
         mO: Optional[cute.Tensor],
         mLSE: Optional[cute.Tensor],
@@ -449,11 +442,6 @@ class BlackwellMultiLatentAttentionForwardFP4(BlackwellMultiLatentAttentionForwa
         if cutlass.const_expr(self.config.enable_pdl):
             cute.arch.griddepcontrol_wait()
 
-        # Define the tensor-global reconstruction scale outside the dynamic
-        # warp-role branches. The K loader folds it into every staged W512
-        # token scale before QK and PV consume that shared value.
-        token_global_scale = mKVScale[0]
-
         # /////////////////////////////////////////////////////////////////////
         #  Empty warps
         # /////////////////////////////////////////////////////////////////////
@@ -487,7 +475,6 @@ class BlackwellMultiLatentAttentionForwardFP4(BlackwellMultiLatentAttentionForwa
                 sKC=sKC_for_tma,
                 sKC_rope=sKC_rope_for_tma,
                 mTokenSF=mCLSF,
-                token_global_scale=token_global_scale,
                 sTokenScale=sTokenScale,
             )
             self.loader_k_role.run(

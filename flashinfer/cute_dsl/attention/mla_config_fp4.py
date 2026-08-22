@@ -21,7 +21,7 @@ from .pipeline_topology import (
 class MLAConfigFP4(MLAConfig):
     """MLA configuration for mixed W512 E2M1 latent and E4M3 RoPE KV.
 
-    The latent dimension is packed E2M1 with one E4M3 scale per token.  The
+    The latent dimension is packed E2M1 with one effective FP32 scale per token.  The
     independent RoPE field and query remain E4M3.  This is deliberately a
     sibling configuration rather than a flag on :class:`MLAConfig` so the
     dense FP8 path stays unchanged.
@@ -66,7 +66,7 @@ def make_mla_fp4_mainloop_spec(
     topology.edges.append(
         PipelineEdge(
             "load_scale",
-            PipelineType.ASYNC,
+            PipelineType.CP_ASYNC,
             stages=config.mma_s_stage,
             producer_warp_ids=(sched.load_tma_k_warp_id,),
             consumer_warp_ids=sched.compute_warp_ids,

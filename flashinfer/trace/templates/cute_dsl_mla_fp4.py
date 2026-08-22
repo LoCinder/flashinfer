@@ -61,7 +61,6 @@ def _cute_dsl_batch_mla_fp4_run_reference(
     output_scale=1.0,
     out=None,
     kv_cache_sf=None,
-    kv_scale=None,
     **_unused,
 ):
     """Materialize W512 latent values, then evaluate MLA in float32."""
@@ -76,13 +75,9 @@ def _cute_dsl_batch_mla_fp4_run_reference(
     rope_dim = 64
     latent_packed = kv_cache[..., : latent_dim // 2]
     rope = kv_cache[..., latent_dim // 2 :].view(torch.float8_e4m3fn).float()
-    token_scale = (
-        kv_cache_sf.view(torch.float8_e4m3fn)
-        if kv_cache_sf.dtype == torch.uint8
-        else kv_cache_sf
-    ).float()
+    token_scale = kv_cache_sf.float()
     latent = _unpack_e2m1(latent_packed)
-    latent = latent * token_scale * kv_scale.float().reshape(1, 1, 1)
+    latent = latent * token_scale
 
     batch_size, q_len, num_heads, _ = q.shape
     output_dtype = out.dtype if out is not None else torch.bfloat16
@@ -120,7 +115,7 @@ cute_dsl_batch_mla_fp4_run_trace = TraceTemplate(
     op_type="mla_paged_fp4",
     name_prefix="cute_dsl_batch_mla_fp4_run",
     description=(
-        "CuTe DSL MLA decode with packed E2M1 latent KV, one E4M3 scale "
+        "CuTe DSL MLA decode with packed E2M1 latent KV, one effective FP32 scale "
         "per 512-value token, and an independent E4M3 RoPE field."
     ),
     axes={
@@ -134,7 +129,6 @@ cute_dsl_batch_mla_fp4_run_trace = TraceTemplate(
         "kv_lora_rank": Var(description="Fixed to 512 by the FP4 wrapper."),
         "max_pages_per_seq": Var(),
         "num_scale_groups": Const(abbrev="sg"),
-        "global_scale_size": Const(abbrev=""),
     },
     inputs={
         "q": Tensor(["batch_size", "q_len_per_request", "num_heads", "head_dim_qk"]),
@@ -151,8 +145,9 @@ cute_dsl_batch_mla_fp4_run_trace = TraceTemplate(
             ["batch_size", "q_len_per_request", "num_heads", "kv_lora_rank"],
             optional=True,
         ),
-        "kv_cache_sf": Tensor(["num_pages", "page_size", "num_scale_groups"]),
-        "kv_scale": Tensor(["global_scale_size"], dtype="float32"),
+        "kv_cache_sf": Tensor(
+            ["num_pages", "page_size", "num_scale_groups"], dtype="float32"
+        ),
     },
     outputs={
         "output": Tensor(
@@ -166,7 +161,6 @@ cute_dsl_batch_mla_fp4_run_trace = TraceTemplate(
         "kv_storage_dim == 320",
         "kv_lora_rank == 512",
         "num_scale_groups == 1",
-        "global_scale_size == 1",
     ],
     tags=[
         "status:verified",

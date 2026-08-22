@@ -40,7 +40,7 @@ def _make_w512_cache(
     source: torch.Tensor,
     latent_dim: int,
     rope_dim: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pack latent E2M1 and return a materialized E4M3 reference cache."""
 
     num_pages, page_size, _ = source.shape
@@ -50,15 +50,9 @@ def _make_w512_cache(
         device=source.device,
     ).view(num_pages, page_size)
     actual_scale = torch.where(token_ids % 2 == 0, 0.5, 1.0)[..., None]
-    global_scale = torch.tensor(
-        [0.125],
-        dtype=torch.float32,
-        device=source.device,
-    )
-    token_scale = (actual_scale / global_scale).to(torch.float8_e4m3fn)
-    represented_scale = token_scale.float() * global_scale
+    token_scale = actual_scale.to(torch.float32)
 
-    normalized = source[..., :latent_dim].float() / represented_scale
+    normalized = source[..., :latent_dim].float() / token_scale
     thresholds = torch.tensor(
         [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0],
         dtype=torch.float32,
@@ -76,12 +70,12 @@ def _make_w512_cache(
     latent = (
         magnitude_lut[magnitude_codes]
         * torch.where(normalized < 0, -1.0, 1.0)
-        * represented_scale
+        * token_scale
     )
     rope = source[..., latent_dim : latent_dim + rope_dim].to(torch.float8_e4m3fn)
     mixed_cache = torch.cat((packed, rope.view(torch.uint8)), dim=-1).contiguous()
     reference_cache = torch.cat((latent, rope.float()), dim=-1).to(torch.float8_e4m3fn)
-    return mixed_cache, token_scale, global_scale, reference_cache
+    return mixed_cache, token_scale, reference_cache
 
 
 @pytest.mark.parametrize("batch_size", [1, 4])
@@ -124,16 +118,16 @@ def test_cute_dsl_mla_decode_fp4(
         dtype=torch.float16,
         device=device,
     )
-    mixed_cache, token_scale, global_scale, reference_cache = _make_w512_cache(
+    mixed_cache, token_scale, reference_cache = _make_w512_cache(
         source,
         latent_dim,
         rope_dim,
     )
 
     logical_fp8_bytes = total_pages * page_size * logical_dim
-    expected_bytes = total_pages * page_size * (latent_dim // 2 + rope_dim + 1)
+    expected_bytes = total_pages * page_size * (latent_dim // 2 + rope_dim + 4)
     assert mixed_cache.nbytes + token_scale.nbytes == expected_bytes
-    assert expected_bytes / logical_fp8_bytes < 0.558
+    assert expected_bytes / logical_fp8_bytes < 0.565
 
     block_tables = torch.arange(
         batch_size * pages_per_batch,
@@ -192,7 +186,6 @@ def test_cute_dsl_mla_decode_fp4(
         q=query,
         kv_cache=mixed_cache,
         kv_cache_sf=token_scale,
-        kv_scale=global_scale,
         block_tables=block_tables,
         seq_lens=seq_lens,
         max_seq_len=max_seq_len,
